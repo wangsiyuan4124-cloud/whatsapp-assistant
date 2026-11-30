@@ -202,6 +202,25 @@ const WORKLET = [
   s = await state();
   assert(!s.boxVisible, 'overlay hidden after the call');
 
+  // 第二通：WhatsApp 先接对方的声音、后要麦克风（2026-11 真通话里出现过），我方翻译也要启动
+  await page.evaluate(async (args) => {
+    const play = new AudioContext({ sampleRate: 16000, latencyHint: 'interactive' });
+    window.__play = play;
+    await play.audioWorklet.addModule('/worklet.js');
+    const node = new AudioWorkletNode(play, 'voip-shared-buffer-playback-processor', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [1] });
+    node.connect(play.destination);
+    await new Promise((r) => setTimeout(r, 1500));
+    const st = await navigator.mediaDevices.getUserMedia(args.c);
+    window.__waMic = st.getAudioTracks()[0];
+  }, { c: VOIP });
+  s = await waitFor((x) => x.voipMapped && x.engaged && x.ttsGain === 1, 'late mic');
+  assert(s.voipMapped && s.engaged && s.ttsGain === 1, 'mic requested after playback: outgoing translation still starts');
+  const late = await page.evaluate(() => window.__watCallDiag().counts.outLate || 0);
+  assert(late === 1, 'late mic path used once');
+  await page.evaluate(async () => { window.__waMic.stop(); await window.__play.close(); });
+  s = await waitFor((x) => !x.voip && x.phase === 'idle', 'hangup 2', 3000);
+  assert(!s.voip, 'second call ends cleanly');
+
   await page.evaluate(() => window.__WAT_CALL__.setOn(false));
   await browser.close();
   server.close();

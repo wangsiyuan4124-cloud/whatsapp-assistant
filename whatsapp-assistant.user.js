@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WhatsApp 发送翻译助手（中文→外语）
 // @namespace    rely-whatsapp-translator
-// @version      1.8.6
+// @version      1.8.7
 // @description  在 WhatsApp 网页版输入中文，自动翻译成英文/其他语言再发送；对方发来的外语自动在原文下方显示中文译文；AI 分析客户级别并给出回复建议；一键生成 PI 形式发票；语音通话可同声传译（默认关闭）。
 // @match        https://web.whatsapp.com/*
 // @grant        GM_xmlhttpRequest
@@ -3769,7 +3769,7 @@
     ch.send = (text) => {
       if (ch.readyState === 3) return;
       out.push(String(text));
-      if (out.length > 600) out.splice(0, out.length - 600);
+      if (out.length > 80) { diag(tag + '.drop', out.length - 80); out.splice(0, out.length - 80); }
       pump();
     };
     ch.close = () => end(false);
@@ -3806,6 +3806,7 @@
     }
     return out;
   }
+  const CALL_SEND_RMS = 0.006;
   function startAliyun(ctx) {
     if (typeof GM_xmlhttpRequest !== 'function') return Promise.reject(new Error('没有 GM_xmlhttpRequest，无法连中转'));
     if (!callAudio) return Promise.reject(new Error('音频还没准备好'));
@@ -3895,13 +3896,35 @@
       micSrc.connect(proc);
       proc.connect(zero);
       zero.connect(callAudio.destination);
+      // 网速慢时（2026-11 实测：每次上传要十几秒），持续送静音会把声音越积越多，字幕晚到几分钟。
+      // 所以只在有声音时送：开口前补 3 包（约 0.4 秒），停口后再送 1.2 秒，让阿里云判断一句话结束；
+      // 静音时每 5 秒送一包，免得连接因为没数据被断开。
+      const pre = [];
+      let hotUntil = 0;
+      let lastSent = 0;
       proc.onaudioprocess = (ev) => {
         if (!ready || !ws || ws.readyState !== 1) return;
         const input = ev.inputBuffer.getChannelData(0);
         const pcm = downsampleTo16k(input, callAudio.sampleRate || 48000);
         if (!pcm.length) return;
-        diag(ctx.direction + '.pkt');
-        try { ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: pcm16ToBase64(pcm) })); } catch (e) {}
+        let sum = 0;
+        for (let i = 0; i < input.length; i++) sum += input[i] * input[i];
+        const rms = Math.sqrt(sum / input.length);
+        const now = Date.now();
+        const msg = () => JSON.stringify({ type: 'input_audio_buffer.append', audio: pcm16ToBase64(pcm) });
+        if (rms >= CALL_SEND_RMS) {
+          if (now >= hotUntil) { pre.splice(0).forEach((m) => { try { ws.send(m); } catch (e) {} }); diag(ctx.direction + '.talk'); }
+          hotUntil = now + 1200;
+        }
+        if (now < hotUntil || now - lastSent > 5000) {
+          lastSent = now;
+          diag(ctx.direction + '.pkt');
+          try { ws.send(msg()); } catch (e) {}
+        } else {
+          pre.push(msg());
+          if (pre.length > 3) pre.shift();
+          diag(ctx.direction + '.skip');
+        }
       };
     } catch (e) { /* 没有采集节点时仍允许会话配置，测试用假 WebSocket */ }
     const handle = {
@@ -4646,6 +4669,7 @@
     if (!callVoip || callVoip.ended) callVoip = { raw: null, mapped: false, playCtx: null, remote: null, ended: false };
     callVoip.playCtx = ctx;
     callVoip.remote = track;
+    if (!callVoip.since) callVoip.since = Date.now();
     callWatchedRemote = track;
     callBoundRemote = null;
     try { ctx.addEventListener('statechange', () => { if (ctx.state === 'closed' && callVoip && callVoip.playCtx === ctx) endVoipCall('通话已结束'); }); } catch (e) {}
@@ -4674,8 +4698,9 @@
     try {
       callPhase = 'live';
       setCallStatus('正在连接翻译…');
-      if (callVoip && callVoip.mapped) await startCallOut();
-      else setCallStatus('只出字幕：这通电话开始时同传还没打开，您的声音按原样送出');
+      // WhatsApp 有时先接对方的声音、后要麦克风（2026-11 实测两种顺序都有），所以这里不能只看一次；
+      // 麦克风后到时由 maintainVoip 补上我方翻译
+      if (callVoip && callVoip.mapped) { callVoip.outTried = true; await startCallOut(); }
       if (callVoip && callVoip.remote) await startCallIn();
     } finally {
       callStarting = false;
@@ -4693,6 +4718,16 @@
   }
   function maintainVoip() {
     if (callStarting) return;
+    if (callVoip && callVoip.mapped && !callVoip.outTried && !callOut) {
+      callVoip.outTried = true;
+      diag('outLate');
+      startCallOut();
+    }
+    // 通话开始 4 秒还没拿到麦克风：多半是同传在通话中途才打开，WhatsApp 已经拿走了原麦克风
+    if (callVoip && !callVoip.mapped && !callVoip.outTried && callVoip.since && Date.now() - callVoip.since > 4000) {
+      callVoip.outTried = true;
+      setCallStatus('只出字幕：这通电话开始时同传还没打开，您的声音按原样送出');
+    }
     if (!callIn && !callInStarting && callVoip && callVoip.remote && callVoip.remote.readyState === 'live') startCallIn();
     if (callAudioMode() === 'speaker') syncSpeakerWatch();
   }
@@ -4708,6 +4743,7 @@
     deliverOriginal(true);
     // WhatsApp 还拿着虚拟麦克风（通话没结束）：保留音频图，只停翻译，继续送 100% 原声
     if (callVoip && callVoip.mapped && !callVoip.ended) {
+      callVoip.outTried = false;
       if (callLevelTimer) { clearInterval(callLevelTimer); callLevelTimer = null; }
       callRemoteHot = false; callHeardRemote = false; callLeoHot = false; callGateOpen = true;
       applyCallDuck();
