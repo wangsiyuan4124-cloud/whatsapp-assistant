@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WhatsApp 发送翻译助手（中文→外语）
 // @namespace    rely-whatsapp-translator
-// @version      1.9.0
+// @version      1.9.1
 // @description  在 WhatsApp 网页版输入中文，自动翻译成英文/其他语言再发送；对方发来的外语自动在原文下方显示中文译文；AI 分析客户级别并给出回复建议；一键生成 PI 形式发票；语音通话可同声传译（默认关闭）。
 // @match        https://web.whatsapp.com/*
 // @grant        GM_xmlhttpRequest
@@ -3733,7 +3733,8 @@
   const RELAY_POLL_TIMEOUT = 30000;
   // 每路只留一个请求在路上：发送和取结果合成一次（中转 send?wait=），没有声音要送时最多等这么久取结果。
   // 2026-11 实测用户电脑上发往同一地址的请求会排队，挂着 20 秒的长轮询会把发送也拖 20 秒，所以不再用长轮询。
-  const RELAY_IDLE_WAIT = 600;
+  // 不能太长：等的时候刚好开口，头几包声音要等这个请求回来才发得出去（1.9.1 由 600 改为 250）
+  const RELAY_IDLE_WAIT = 250;
   function openRelayChannel(relay, relayKey, tag) {
     tag = tag || 'ch';
     const base = relayBase(relay);
@@ -3941,7 +3942,8 @@
     }
     try {
       micSrc = callAudio.createMediaStreamSource(new MediaStream([ctx.track]));
-      proc = callAudio.createScriptProcessor(2048, 1, 1); // 约 43 毫秒一包，比 4096 少等一半
+      // 16kHz 下 1024 点 = 64 毫秒一包（1.9.1 由 2048 改小，少等一半）
+      proc = callAudio.createScriptProcessor(1024, 1, 1);
       zero = callAudio.createGain();
       zero.gain.value = 0;
       micSrc.connect(proc);
@@ -3973,7 +3975,7 @@
           try { ws.send(msg()); } catch (e) {}
         } else {
           pre.push(msg());
-          if (pre.length > 3) pre.shift();
+          if (pre.length > 6) pre.shift(); // 约 0.4 秒
           diag(ctx.direction + '.skip');
         }
       };
@@ -4133,9 +4135,19 @@
     arr.push(text.length > 180 ? text.slice(-180) : text);
     if (arr.length > 4) arr.shift();
   }
+  let callZhSrcAt = 0;
   function commitCallText(key) {
     const text = (callBucket[key] || '').trim();
     callBucket[key] = '';
+    // 对方说中文时，阿里云「中译中」常常不返回译文，字幕就空了一段：直接把原话当字幕，并跳过紧跟着的那条译文（免得重复）
+    if (key === 'inSrc' && text && callInId() !== 'openai-transcribe' && (detectLang(text) === 'zh' || (/[一-鿿]/.test(text) && !/[A-Za-z]{3,}/.test(text)))) {
+      pushCallHist('inZh', text);
+      callZhSrcAt = Date.now();
+    } else if (key === 'inZh' && callZhSrcAt && Date.now() - callZhSrcAt < 2500) {
+      callZhSrcAt = 0;
+      paintCall();
+      return;
+    }
     if (text) pushCallHist(key, text);
     paintCall();
     if (key === 'inSrc' && callInId() === 'openai-transcribe' && text) translateIncomingLine(text);

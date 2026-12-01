@@ -171,6 +171,17 @@ function assert(cond, msg) {
   await page.waitForTimeout(50);
   const sub = await page.evaluate(() => window.__WAT_CALL__.state().overlay);
   assert(sub.indexOf('客户说瑞虎') >= 0, 'incoming subtitle uses the text delta');
+  // 对方说中文：原话直接当字幕，紧跟着的「中译中」那条不再重复显示
+  await page.evaluate(() => {
+    const sock = window.__sockets.find((s) => s.sent.some((m) => m.session && m.session.output_modalities && m.session.output_modalities.join(',') === 'text'));
+    sock.server({ type: 'response.done' });
+    sock.server({ type: 'conversation.item.input_audio_transcription.completed', transcript: '下周可以发货吗' });
+    sock.server({ type: 'response.text.delta', delta: '下周能发货吗' });
+    sock.server({ type: 'response.done' });
+  });
+  await page.waitForTimeout(400);
+  const zhSub = await page.evaluate(() => window.__WAT_CALL__.state().overlay);
+  assert(zhSub.indexOf('下周可以发货吗') >= 0 && zhSub.indexOf('下周能发货吗') < 0, 'Chinese speech is shown as-is, without a duplicate line ' + zhSub.replace(/\s+/g, ' ').slice(0, 160));
 
   await page.evaluate(() => {
     window.__sockets[0].server({ type: 'error', error: { message: 'no semantic result after merged audio exceeded 60s' } });
