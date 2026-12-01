@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WhatsApp 发送翻译助手（中文→外语）
 // @namespace    rely-whatsapp-translator
-// @version      1.8.7
+// @version      1.8.8
 // @description  在 WhatsApp 网页版输入中文，自动翻译成英文/其他语言再发送；对方发来的外语自动在原文下方显示中文译文；AI 分析客户级别并给出回复建议；一键生成 PI 形式发票；语音通话可同声传译（默认关闭）。
 // @match        https://web.whatsapp.com/*
 // @grant        GM_xmlhttpRequest
@@ -4568,6 +4568,8 @@
     }
   }
   async function startCallIn() {
+    // 同一时间只开一路对方字幕：重复开会多占连接（浏览器对同一服务器最多 6 条），慢网下请求排队一分钟
+    if (callInStarting) return;
     const my = ++callInGen;
     if (callIn) { const old = callIn; callIn = null; try { old.close(); } catch (e) {} }
     const fromPc = callActivePc ? remoteCallTrack(callActivePc) : null;
@@ -4575,6 +4577,13 @@
     if (!track) return;
     const prov = CALL_PROVIDERS[callInId()];
     if (!prov || prov.dirs === 'out') return;
+    // WhatsApp 先接对方声音、还没要麦克风时，插件的音频环境还没建：这里先建好，免得第一次必然失败
+    if (!callAudio || callAudio.state === 'closed') {
+      const AC = pageWin().AudioContext || pageWin().webkitAudioContext;
+      try { callAudio = new AC({ sampleRate: 16000, latencyHint: 'interactive' }); } catch (e) { try { callAudio = new AC(); } catch (e2) {} }
+      if (callAudio && callAudio.state !== 'running') { try { await Promise.race([callAudio.resume(), sleep(400)]); } catch (e) {} }
+      if (my !== callInGen) return;
+    }
     callInStarting = true;
     try {
       const handle = await prov.start({
@@ -4728,7 +4737,7 @@
       callVoip.outTried = true;
       setCallStatus('只出字幕：这通电话开始时同传还没打开，您的声音按原样送出');
     }
-    if (!callIn && !callInStarting && callVoip && callVoip.remote && callVoip.remote.readyState === 'live') startCallIn();
+    if (!callIn && !callInStarting && !callTimers.in && callVoip && callVoip.remote && callVoip.remote.readyState === 'live') startCallIn();
     if (callAudioMode() === 'speaker') syncSpeakerWatch();
   }
 
