@@ -34,7 +34,18 @@ function assert(cond, msg) {
   assert(phrases.zh.Tiggo === '瑞虎', 'incoming phrases map foreign names back to Chinese');
   assert(phrases.out.session.output_modalities.join(',') === 'text,audio', 'outgoing is text and audio');
   assert(phrases.out.session.translation.language === 'es', 'outgoing target follows the chosen language');
-  assert(phrases.out.session.audio.output.voice === 'Tina', 'default voice is Tina');
+  assert(phrases.out.session.audio.output.voice === 'Ethan', 'default voice is the male Ethan');
+  const voices = await page.evaluate(() => {
+    const api = window.__WAT_CALL__;
+    GM_setValue('callVoice', 'Ryan');
+    const ryan = api.aliyunSession({ direction: 'out', lang: 'en', silenceMs: 400, phrases: {} }).session.audio.output.voice;
+    const clone = api.aliyunSession({ direction: 'out', lang: 'en', silenceMs: 400, phrases: {}, clone: true }).session;
+    GM_setValue('callVoice', 'NotAVoice');
+    const bad = api.aliyunSession({ direction: 'out', lang: 'en', silenceMs: 400, phrases: {} }).session.audio.output.voice;
+    GM_setValue('callVoice', 'Ethan');
+    return { ryan, cloneVoice: clone.audio.output.voice, cloneOn: clone.enable_voice_clone, bad };
+  });
+  assert(voices.ryan === 'Ryan' && voices.cloneVoice === 'default' && voices.cloneOn === true && voices.bad === 'Ethan', 'voice setting used; clone uses default; unknown falls back ' + JSON.stringify(voices));
   assert(phrases.out.session.audio.input.turn_detection.type === 'server_vad', 'uses server VAD');
   assert(phrases.inn.session.output_modalities.join(',') === 'text' && !phrases.inn.session.audio.output, 'incoming is text only');
   assert(phrases.url === 'wss://relay.example/aliyun?k=secret', 'relay url ' + phrases.url);

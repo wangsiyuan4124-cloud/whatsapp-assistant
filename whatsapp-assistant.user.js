@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WhatsApp 发送翻译助手（中文→外语）
 // @namespace    rely-whatsapp-translator
-// @version      1.8.9
+// @version      1.9.0
 // @description  在 WhatsApp 网页版输入中文，自动翻译成英文/其他语言再发送；对方发来的外语自动在原文下方显示中文译文；AI 分析客户级别并给出回复建议；一键生成 PI 形式发票；语音通话可同声传译（默认关闭）。
 // @match        https://web.whatsapp.com/*
 // @grant        GM_xmlhttpRequest
@@ -3634,6 +3634,20 @@
   }
 
   const ALIYUN_MODEL = 'qwen3.8-livetranslate-flash-realtime';
+  // 实时同传可用的音色（阿里云百炼「音色列表」LiveTranslate 3.8 / 3.5 实时，2026-11）。性别取自同名音色在 Qwen-TTS 列表里的标注。
+  const CALL_VOICES = [
+    ['Ethan', '男声 · 晨煦（默认）'],
+    ['Ryan', '男声 · 甜茶'],
+    ['Aiden', '男声 · 艾登'],
+    ['Andre', '男声 · 安德雷'],
+    ['Tina', '女声 · 甜甜（阿里云默认）'],
+    ['Serena', '女声 · 苏瑶'],
+    ['Jennifer', '女声 · 詹妮弗'],
+  ];
+  function callVoice() {
+    const v = store.get('callVoice', 'Ethan');
+    return CALL_VOICES.some((x) => x[0] === v) ? v : 'Ethan';
+  }
   function aliyunPhrases(targetLang) {
     const phrases = {};
     let n = 0;
@@ -3685,7 +3699,8 @@
       },
     };
     if (!incoming) {
-      session.audio.output = { voice: 'Tina' };
+      // 声音复刻时文档要求 voice 填 default；否则用设置里选的音色（默认男声 Ethan）
+      session.audio.output = { voice: opts.clone ? 'default' : (opts.voice || callVoice()) };
       if (opts.clone) {
         session.enable_voice_clone = true;
         session.voice_clone_options = { frequency: 'once' };
@@ -5079,6 +5094,9 @@
     });
     outSel.value = callOutId();
     inSel.value = callInId();
+    const voiceSel = h('select', { id: 'wat-call-voice', class: 'pi-in' });
+    CALL_VOICES.forEach((x) => voiceSel.appendChild(h('option', { value: x[0] }, x[1])));
+    voiceSel.value = callVoice();
     const cloneIn = h('input', { type: 'checkbox', id: 'wat-call-clone' });
     cloneIn.checked = !!store.get('callAliyunClone', false);
     const silenceIn = h('input', { type: 'number', id: 'wat-call-silence', min: '200', max: '800', step: '50' });
@@ -5135,7 +5153,8 @@
       h('label', null, 'OpenAI API Key（只用 OpenAI 引擎、且没有中转时才填。阿里云的长期 Key 不要填在这里）'), keyIn,
       h('div', { class: 'wp-btns' }, testBtn),
       h('label', null, '我说话（译给客户听）'), outSel,
-      h('label', { class: 'ws-inline' }, cloneIn, ' 阿里云尽量模仿我的声音（实时声音复刻，默认用 Tina）'),
+      h('label', null, '客户听到的译文声音（阿里云）'), voiceSel,
+      h('label', { class: 'ws-inline' }, cloneIn, ' 阿里云尽量模仿我的声音（实时声音复刻；勾上后上面的声音不起作用）'),
       h('div', { class: 'wp-muted' }, '阿里云（默认）：边说边译，并会把下面的「通话术语」和基本设置里的翻译术语表交给模型。选 OpenAI 时：「OpenAI 同声传译」延迟最低，但不能带术语表（车型名可能读错）；要强制 Chery、R8 这类译法选「OpenAI 带术语表」，它会等一句说完（下面的停顿）再开口，大约慢半秒。'),
       h('label', null, '对方说话（只给您看字幕）'), inSel,
       h('div', { class: 'wp-muted' }, '阿里云（默认）：对方的话只出中文文字，不生成语音，比较省。选 OpenAI 时：「转写再翻译」更省（约 $0.017/分钟），「同声传译」约 $0.034/分钟。价格以各家官网为准。'),
@@ -5157,6 +5176,7 @@
       store.set('callRelayKey', relayKeyIn.value.trim());
       store.set('callApiKey', keyIn.value.trim());
       store.set('callAliyunClone', !!cloneIn.checked);
+      if (voiceSel.value) store.set('callVoice', voiceSel.value);
       if (outSel.value) store.set('callOutProvider', outSel.value);
       if (inSel.value) store.set('callInProvider', inSel.value);
       const silence = Number(silenceIn.value);
