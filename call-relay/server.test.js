@@ -130,6 +130,17 @@ function once(server, method, path, headers, body) {
     const waited = JSON.parse((await pollWait).body);
     const took = Date.now() - t0;
     assert(waited.events.length >= 1 && took >= 250 && took < 3000, 'long poll waits, then returns as soon as an event arrives (' + took + 'ms)');
+    // send 带 wait：转发完顺便返回事件（插件每路只留一个请求在路上）
+    const t1 = Date.now();
+    const combo = await once(relay, 'POST', '/aliyun/send?id=' + sid + '&wait=1000', auth, JSON.stringify([JSON.stringify({ type: 'ping' })]));
+    const comboBody = JSON.parse(combo.body);
+    assert(combo.status === 200 && Array.isArray(comboBody.events) && comboBody.events.length >= 1 && Date.now() - t1 < 1500, 'send with wait returns events in the same request');
+    const t2 = Date.now();
+    const empty = JSON.parse((await once(relay, 'POST', '/aliyun/send?id=' + sid + '&wait=300', auth, '[]')).body);
+    const tookEmpty = Date.now() - t2;
+    assert(Array.isArray(empty.events) && empty.events.length === 0 && tookEmpty >= 250 && tookEmpty < 1500, 'send with wait and nothing queued returns after the wait (' + tookEmpty + 'ms)');
+    const zero = JSON.parse((await once(relay, 'POST', '/aliyun/send?id=' + sid + '&wait=0', auth, '[]')).body);
+    assert(Array.isArray(zero.events), 'wait=0 returns at once');
     const wrongId = await once(relay, 'POST', '/aliyun/poll?id=nope', auth, '{}');
     assert(wrongId.status === 404, 'unknown session is 404');
     const closed = await once(relay, 'POST', '/aliyun/close?id=' + sid, auth, '{}');

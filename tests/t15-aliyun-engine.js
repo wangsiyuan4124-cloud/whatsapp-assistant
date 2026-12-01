@@ -59,9 +59,13 @@ function assert(cond, msg) {
     Sess.prototype.server = function (obj) { this.push(obj); };
     const prevGM = window.GM_xmlhttpRequest;
     window.GM_xmlhttpRequest = (o) => {
-      const m = /\/aliyun\/(open|send|poll|close)(?:\?id=(\d+))?$/.exec(o.url || '');
+      const m = /\/aliyun\/(open|send|poll|close)(?:\?id=(\d+))?(?:&wait=(\d+))?$/.exec(o.url || '');
       if (!m) return prevGM(o);
-      const reply = (status, body) => setTimeout(() => o.onload({ status, responseText: JSON.stringify(body) }), 2);
+      // 记下每个会话同时在路上的请求数：插件应每路只留一个（用户电脑上同一地址的请求会排队）
+      const ss = m[2] != null ? window.__sockets[Number(m[2])] : null;
+      if (ss && m[1] !== 'close') { ss.inflight = (ss.inflight || 0) + 1; ss.maxInflight = Math.max(ss.maxInflight || 0, ss.inflight); }
+      if (m[3] != null) window.__waits = (window.__waits || 0) + 1;
+      const reply = (status, body) => setTimeout(() => { if (ss && m[1] !== 'close') ss.inflight--; o.onload({ status, responseText: JSON.stringify(body) }); }, 2);
       const auth = (o.headers && o.headers.Authorization) || '';
       if (m[1] === 'open') {
         const s = new Sess(o.url, auth);
@@ -76,13 +80,13 @@ function assert(cond, msg) {
           s.sent.push(msg);
           if (msg.type === 'session.update') setTimeout(() => s.push({ type: 'session.updated', session: msg.session }), 5);
         });
-        return reply(200, { ok: true });
+        if (m[3] == null) return reply(200, { ok: true });
       }
       if (m[1] === 'close') { s.closed = true; return reply(200, { ok: true }); }
       const flush = () => reply(200, { events: s.queue.splice(0), closed: s.closed });
       if (s.queue.length) return flush();
       s.waiter = flush;
-      setTimeout(() => { if (s.waiter === flush) { s.waiter = null; flush(); } }, 300);
+      setTimeout(() => { if (s.waiter === flush) { s.waiter = null; flush(); } }, m[3] != null ? Math.min(300, Number(m[3])) : 300);
     };
     const Ctx = window.AudioContext || window.webkitAudioContext;
     const ctx = new Ctx();
@@ -125,6 +129,9 @@ function assert(cond, msg) {
   assert(first.url === 'https://relay.example/aliyun/open' && first.auth === 'Bearer secret', 'connects via the relay over GM_xmlhttpRequest ' + JSON.stringify(first));
   const audioSent = await wait(() => window.__sockets[0].sent.some((m) => m.type === 'input_audio_buffer.append'), 'no audio reached the relay');
   assert(audioSent, 'microphone audio is sent through the relay channel');
+  await page.waitForTimeout(600);
+  const flight = await page.evaluate(() => ({ max: window.__sockets[0].maxInflight || 0, waits: window.__waits || 0 }));
+  assert(flight.max === 1 && flight.waits > 0, 'one request in flight per direction (send + receive combined) ' + JSON.stringify(flight));
 
   await page.evaluate(() => {
     window.__sockets[0].server({ type: 'response.audio_transcript.delta', delta: 'The Tiggo is ready' });

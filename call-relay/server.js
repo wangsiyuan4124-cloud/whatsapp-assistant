@@ -84,6 +84,9 @@ function forwardOpenAI(target, openaiKey, body) {
  *   POST /aliyun/open          → 本服务去连阿里云，返回 {id}
  *   POST /aliyun/send?id=      → body 是 JSON 字符串数组，逐条转给阿里云
  *   POST /aliyun/poll?id=      → 长轮询，等最多 POLL_MS，返回 {events:[阿里云原文…], closed}
+ *   带 &wait=毫秒（0–20000）时：send 转发完顺便像 poll 一样返回事件，最多等这么久；poll 也按它等。
+ *   （2026-11 实测：用户电脑上 Tampermonkey / 代理会把发往同一地址的请求排队，挂着 20 秒的长轮询会把发送也拖 20 秒。
+ *    插件因此每路只留一个请求在路上：发送 + 取结果合在一次，wait 设 1 秒左右。）
  *   POST /aliyun/close?id=     → 关掉
  * 鉴权都用 Authorization: Bearer <RELAY_KEY>。60 秒没人来取/送就自动关掉。
  */
@@ -153,7 +156,7 @@ function makeHub(deps) {
       else if (s.pending.length < 400) s.pending.push(t);
     });
   }
-  function poll(s, res) {
+  function poll(s, res, ms) {
     if (s.waiter) wake(s); // 同一时间只留一个等待中的请求
     const flush = () => {
       const events = s.queue.splice(0);
@@ -163,7 +166,8 @@ function makeHub(deps) {
       if (closed) sessions.delete(s.id);
     };
     if (s.queue.length || s.closed) { flush(); return; }
-    const w = { flush, timer: setTimeout(() => { if (s.waiter === w) { s.waiter = null; flush(); } }, POLL_MS) };
+    if (ms === 0) { flush(); return; }
+    const w = { flush, timer: setTimeout(() => { if (s.waiter === w) { s.waiter = null; flush(); } }, ms == null ? POLL_MS : ms) };
     s.waiter = w;
     res.on('close', () => { if (s.waiter === w) { s.waiter = null; clearTimeout(w.timer); } });
   }
@@ -178,7 +182,12 @@ async function handleAliyunHttp(req, res, deps, path) {
   const hub = deps.hub;
   if (path === '/aliyun/open') { const r = hub.open(); send(res, r.status, r.body); return; }
   let id = '';
-  try { id = new URL(req.url || '/', 'http://127.0.0.1').searchParams.get('id') || ''; } catch (e) { id = ''; }
+  let wait = null;
+  try {
+    const q = new URL(req.url || '/', 'http://127.0.0.1').searchParams;
+    id = q.get('id') || '';
+    if (q.has('wait')) { const n = Number(q.get('wait')); wait = isFinite(n) ? Math.max(0, Math.min(POLL_MS, Math.round(n))) : null; }
+  } catch (e) { id = ''; }
   const s = hub.get(id);
   if (!s) { send(res, 404, { error: 'no such session', closed: true }); return; }
   if (path === '/aliyun/send') {
@@ -187,10 +196,11 @@ async function handleAliyunHttp(req, res, deps, path) {
     if (!Array.isArray(list)) list = [list];
     if (s.closed) { send(res, 410, { error: 'closed', closed: true }); return; }
     hub.sendMany(s, list);
+    if (wait != null) { hub.poll(s, res, wait); return; }
     send(res, 200, { ok: true });
     return;
   }
-  if (path === '/aliyun/poll') { hub.poll(s, res); return; }
+  if (path === '/aliyun/poll') { hub.poll(s, res, wait); return; }
   if (path === '/aliyun/close') { hub.close(s); send(res, 200, { ok: true }); return; }
   send(res, 404, { error: 'not found' });
 }

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WhatsApp 发送翻译助手（中文→外语）
 // @namespace    rely-whatsapp-translator
-// @version      1.8.8
+// @version      1.8.9
 // @description  在 WhatsApp 网页版输入中文，自动翻译成英文/其他语言再发送；对方发来的外语自动在原文下方显示中文译文；AI 分析客户级别并给出回复建议；一键生成 PI 形式发票；语音通话可同声传译（默认关闭）。
 // @match        https://web.whatsapp.com/*
 // @grant        GM_xmlhttpRequest
@@ -3716,6 +3716,9 @@
   // WhatsApp 网页的安全策略（connect-src）只允许连 WhatsApp / Facebook 自己的域名，网页里 new WebSocket 到我们的服务器会被拦；
   // GM_xmlhttpRequest 由 Tampermonkey 扩展发出，不受这条限制。发送：POST 批量；接收：长轮询。
   const RELAY_POLL_TIMEOUT = 30000;
+  // 每路只留一个请求在路上：发送和取结果合成一次（中转 send?wait=），没有声音要送时最多等这么久取结果。
+  // 2026-11 实测用户电脑上发往同一地址的请求会排队，挂着 20 秒的长轮询会把发送也拖 20 秒，所以不再用长轮询。
+  const RELAY_IDLE_WAIT = 600;
   function openRelayChannel(relay, relayKey, tag) {
     tag = tag || 'ch';
     const base = relayBase(relay);
@@ -3745,6 +3748,40 @@
         busy = false; pump();
       }, (e) => { diag(tag + '.sendFail', String(e && e.message)); busy = false; end(true); });
     };
+    let legacy = false;
+    const exchange = async () => {
+      while (ch.readyState === 1 && !legacy) {
+        const batch = out.splice(0, 60);
+        const wait = (batch.length || out.length) ? 0 : RELAY_IDLE_WAIT;
+        let r;
+        const t = Date.now();
+        try {
+          r = JSON.parse(await post('/aliyun/send?id=' + id + '&wait=' + wait, JSON.stringify(batch)));
+          diagHttp(tag + (batch.length ? '.send' : '.poll'), Date.now() - t);
+          fails = 0;
+        } catch (e) {
+          if (ch.readyState !== 1) return;
+          const m = String(e && e.message);
+          diag(tag + '.xFail', m);
+          if (/^HTTP 4/.test(m) || ++fails >= 3) { end(true); return; }
+          out.unshift.apply(out, batch);
+          await sleep(300 * fails);
+          continue;
+        }
+        if (!r || !Array.isArray(r.events)) {
+          // 老版本中转（send 只回 {ok:true}）：退回原来的「发送 + 长轮询」
+          legacy = true;
+          diag(tag + '.legacy');
+          loop(); pump();
+          return;
+        }
+        if (out.length > 20) diag(tag + '.backlog', out.length);
+        for (let i = 0; i < r.events.length; i++) {
+          if (ch.readyState === 1 && ch.onmessage) { try { ch.onmessage({ data: r.events[i] }); } catch (e) {} }
+        }
+        if (r.closed) { end(false); return; }
+      }
+    };
     const loop = async () => {
       while (ch.readyState === 1) {
         let r;
@@ -3770,7 +3807,7 @@
       if (ch.readyState === 3) return;
       out.push(String(text));
       if (out.length > 80) { diag(tag + '.drop', out.length - 80); out.splice(0, out.length - 80); }
-      pump();
+      if (legacy) pump();
     };
     ch.close = () => end(false);
     const tOpen = Date.now();
@@ -3782,8 +3819,7 @@
       id = r.id;
       ch.readyState = 1;
       if (ch.onopen) { try { ch.onopen(); } catch (e) {} }
-      loop();
-      pump();
+      exchange();
     }).catch((e) => { diag(tag + '.openFail', String(e && e.message)); end(true); });
     return ch;
   }
