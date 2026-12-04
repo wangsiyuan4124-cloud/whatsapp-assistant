@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WhatsApp 发送翻译助手（中文→外语）
 // @namespace    rely-whatsapp-translator
-// @version      1.9.1
+// @version      1.9.2
 // @description  在 WhatsApp 网页版输入中文，自动翻译成英文/其他语言再发送；对方发来的外语自动在原文下方显示中文译文；AI 分析客户级别并给出回复建议；一键生成 PI 形式发票；语音通话可同声传译（默认关闭）。
 // @match        https://web.whatsapp.com/*
 // @grant        GM_xmlhttpRequest
@@ -3146,7 +3146,13 @@
     const h = callDiag.http[tag] || (callDiag.http[tag] = { n: 0, sum: 0, max: 0, last: 0 });
     h.n++; h.sum += ms; h.last = ms; if (ms > h.max) h.max = ms;
   }
-  function diagReset() { callDiag.t0 = Date.now(); callDiag.log = []; callDiag.n = {}; callDiag.http = {}; callDiag.lvl = { rMax: 0, lMax: 0, rSum: 0, lSum: 0, k: 0 }; }
+  function diagLat(tag, ms) {
+    if (!(ms >= 0) || ms > 60000) return;
+    const L = callDiag.lat || (callDiag.lat = {});
+    const h = L[tag] || (L[tag] = { n: 0, sum: 0, max: 0, last: 0 });
+    h.n++; h.sum += ms; h.last = ms; if (ms > h.max) h.max = ms;
+  }
+  function diagReset() { callDiag.t0 = Date.now(); callDiag.log = []; callDiag.n = {}; callDiag.http = {}; callDiag.lat = {}; callDiag.lvl = { rMax: 0, lMax: 0, rSum: 0, lSum: 0, k: 0 }; }
   const callHist = { inZh: [], inSrc: [], out: [], me: [] };
   const callBucket = { inZh: '', inSrc: '', out: '', me: '' };
 
@@ -3735,6 +3741,10 @@
   // 2026-11 实测用户电脑上发往同一地址的请求会排队，挂着 20 秒的长轮询会把发送也拖 20 秒，所以不再用长轮询。
   // 不能太长：等的时候刚好开口，头几包声音要等这个请求回来才发得出去（1.9.1 由 600 改为 250）
   const RELAY_IDLE_WAIT = 250;
+  // 待发的声音包（每包 64 毫秒）：最多积压约 25 秒才丢最旧的；每次请求最多带约 10 秒。
+  // 1.9.1 曾经只留 80 包（约 5 秒），网络一卡，长句开头就被丢掉，客户只听到后半句。
+  const RELAY_MAX_QUEUE = 400;
+  const RELAY_BATCH = 150;
   function openRelayChannel(relay, relayKey, tag) {
     tag = tag || 'ch';
     const base = relayBase(relay);
@@ -3756,7 +3766,7 @@
     const pump = () => {
       if (busy || ch.readyState !== 1 || !out.length) return;
       busy = true;
-      const batch = out.splice(0, 60);
+      const batch = out.splice(0, RELAY_BATCH);
       const t = Date.now();
       post('/aliyun/send?id=' + id, JSON.stringify(batch)).then(() => {
         diagHttp(tag + '.send', Date.now() - t);
@@ -3767,7 +3777,7 @@
     let legacy = false;
     const exchange = async () => {
       while (ch.readyState === 1 && !legacy) {
-        const batch = out.splice(0, 60);
+        const batch = out.splice(0, RELAY_BATCH);
         const wait = (batch.length || out.length) ? 0 : RELAY_IDLE_WAIT;
         let r;
         const t = Date.now();
@@ -3822,7 +3832,7 @@
     ch.send = (text) => {
       if (ch.readyState === 3) return;
       out.push(String(text));
-      if (out.length > 80) { diag(tag + '.drop', out.length - 80); out.splice(0, out.length - 80); }
+      if (out.length > RELAY_MAX_QUEUE) { diag(tag + '.drop', out.length - RELAY_MAX_QUEUE); out.splice(0, out.length - RELAY_MAX_QUEUE); }
       if (legacy) pump();
     };
     ch.close = () => end(false);
@@ -3879,6 +3889,7 @@
     let proc = null;
     let zero = null;
     let micSrc = null;
+    const timing = { talkAt: 0, startAt: 0, stopAt: 0, firstOut: false };
     const openSocket = () => new Promise((resolve, reject) => {
       const sock = openRelayChannel(relay, relayKey, ctx.direction);
       ws = sock;
@@ -3891,6 +3902,22 @@
         try { msg = JSON.parse(ev.data); } catch (e) { return; }
         diag(ctx.direction + '.ev.' + msg.type);
         if (msg.type !== 'response.audio.delta' && msg.type !== 'response.text.delta' && msg.type !== 'response.audio_transcript.delta' && msg.type !== 'conversation.item.input_audio_transcription.delta') diag(ctx.direction + '.ev', msg.type);
+        try {
+          const T = timing;
+          const now = Date.now();
+          if (msg.type === 'input_audio_buffer.speech_started') {
+            if (T.talkAt) diagLat(ctx.direction + '.talkToHeard', now - T.talkAt);
+            T.startAt = now; T.firstOut = false;
+          } else if (msg.type === 'input_audio_buffer.speech_stopped') {
+            T.stopAt = now;
+          } else if (!T.firstOut && T.startAt && (msg.type === 'response.audio.delta' || msg.type === 'response.text.delta' || msg.type === 'response.audio_transcript.delta')) {
+            T.firstOut = true;
+            diagLat(ctx.direction + '.startToFirstOut', now - T.startAt);
+          } else if (msg.type === 'response.done' && T.stopAt) {
+            diagLat(ctx.direction + '.stopToDone', now - T.stopAt);
+            T.stopAt = 0;
+          }
+        } catch (e) {}
         if (msg.type === 'session.created') {
           try { sock.send(JSON.stringify(update)); } catch (e) { fail(e); }
           return;
@@ -3966,7 +3993,7 @@
         const now = Date.now();
         const msg = () => JSON.stringify({ type: 'input_audio_buffer.append', audio: pcm16ToBase64(pcm) });
         if (rms >= CALL_SEND_RMS) {
-          if (now >= hotUntil) { pre.splice(0).forEach((m) => { try { ws.send(m); } catch (e) {} }); diag(ctx.direction + '.talk'); }
+          if (now >= hotUntil) { pre.splice(0).forEach((m) => { try { ws.send(m); } catch (e) {} }); diag(ctx.direction + '.talk'); timing.talkAt = now; }
           hotUntil = now + 1200;
         }
         if (now < hotUntil || now - lastSent > 5000) {
@@ -5074,6 +5101,7 @@
       state: st,
       counts: callDiag.n,
       http: http,
+      latency: Object.keys(callDiag.lat || {}).reduce((o, k) => { const h = callDiag.lat[k]; o[k] = { n: h.n, avg: Math.round(h.sum / Math.max(1, h.n)), max: h.max, last: h.last }; return o; }, {}),
       levels: { remoteAvg: L.k ? +(L.rSum / L.k).toFixed(4) : 0, remoteMax: +L.rMax.toFixed(4), localAvg: L.k ? +(L.lSum / L.k).toFixed(4) : 0, localMax: +L.lMax.toFixed(4), thresholds: [callRemoteRms(), callLocalRms()] },
       captions: { inZh: callHist.inZh.length, inSrc: callHist.inSrc.length, out: callHist.out.length, me: callHist.me.length },
       log: callDiag.log.slice(-150),
