@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WhatsApp 发送翻译助手（中文→外语）
 // @namespace    rely-whatsapp-translator
-// @version      1.9.2
+// @version      1.9.3
 // @description  在 WhatsApp 网页版输入中文，自动翻译成英文/其他语言再发送；对方发来的外语自动在原文下方显示中文译文；AI 分析客户级别并给出回复建议；一键生成 PI 形式发票；语音通话可同声传译（默认关闭）。
 // @match        https://web.whatsapp.com/*
 // @grant        GM_xmlhttpRequest
@@ -4083,7 +4083,7 @@
     const tip = document.getElementById('wat-call-tip');
     if (tip) {
       tip.textContent = callAudioMode() === 'speaker'
-        ? '外放模式：对方说话时，您的麦克风不会送去翻译（含说完后约 ' + callSpeakerHangMs() + ' 毫秒）。等您开口再继续。中文译文不从扬声器播放。房间要安静。'
+        ? '外放模式：对方说话时，您的麦克风不会送去翻译（含说完后约 ' + callSpeakerHangMs() + ' 毫秒）。对方停口后马上恢复。中文译文不从扬声器播放。房间要安静。'
         : '耳机模式：您的话一直送去翻译。请戴耳机。用扬声器外放时，放出的声音会被麦克风收进去，再翻一遍。';
     }
   }
@@ -4293,11 +4293,19 @@
       } catch (e) {}
     }, 80);
   }
+  // 外放模式只在「对方正在说话（含尾音）」时关门。1.9.3 之前对方停口后还要等 Leo 音量超过门槛才开门，
+  // 2026-12 实测 Leo 平均音量只有 0.019，一句话开头声音轻就被挡掉，客户只听到后半句。
   function gateShouldClose() {
     if (callAudioMode() !== 'speaker') return false;
-    if (callRemoteHot) return true;
-    if (callHeardRemote && !callLeoHot) return true;
-    return false;
+    return !!callRemoteHot;
+  }
+  // 对方底噪：快降慢升地跟着对方音量走。「对方在说话」的门槛至少是底噪的 3 倍，
+  // 免得对方那边背景吵（实测平均 0.042，比默认门槛 0.02 还高）就一直以为对方在说话。
+  let callRemoteFloor = 0;
+  function remoteSpeechRms(r) {
+    if (!callRemoteFloor || r < callRemoteFloor) callRemoteFloor = callRemoteFloor ? callRemoteFloor * 0.9 + r * 0.1 : r;
+    else callRemoteFloor += (r - callRemoteFloor) * 0.002;
+    return Math.max(callRemoteRms(), Math.min(0.2, callRemoteFloor * 3));
   }
   function noteCallLevels(remoteRms, localRms) {
     const now = Date.now();
@@ -4305,7 +4313,7 @@
     L.k++; L.rSum += remoteRms; L.lSum += localRms;
     if (remoteRms > L.rMax) L.rMax = remoteRms;
     if (localRms > L.lMax) L.lMax = localRms;
-    if (remoteRms >= callRemoteRms()) {
+    if (remoteRms >= remoteSpeechRms(remoteRms)) {
       callHeardRemote = true;
       callRemoteHot = true;
       callRemoteUntil = now + callSpeakerHangMs();
@@ -5102,6 +5110,7 @@
       counts: callDiag.n,
       http: http,
       latency: Object.keys(callDiag.lat || {}).reduce((o, k) => { const h = callDiag.lat[k]; o[k] = { n: h.n, avg: Math.round(h.sum / Math.max(1, h.n)), max: h.max, last: h.last }; return o; }, {}),
+      remoteFloor: +callRemoteFloor.toFixed(4),
       levels: { remoteAvg: L.k ? +(L.rSum / L.k).toFixed(4) : 0, remoteMax: +L.rMax.toFixed(4), localAvg: L.k ? +(L.lSum / L.k).toFixed(4) : 0, localMax: +L.lMax.toFixed(4), thresholds: [callRemoteRms(), callLocalRms()] },
       captions: { inZh: callHist.inZh.length, inSrc: callHist.inSrc.length, out: callHist.out.length, me: callHist.me.length },
       log: callDiag.log.slice(-150),
@@ -5203,11 +5212,11 @@
       h('label', null, '原声混入（0–100，0 表示客户只听到译文）'), duckIn,
       h('div', { class: 'wp-muted' }, '15 左右是译文下面垫一层很小的您的原声。翻译服务一旦断开，会立刻改回 100% 原声，避免对方听成静音。'),
       h('label', null, '听音方式（通话中也可以在浮层里改）'), modeSel,
-      h('div', { class: 'wp-muted' }, '耳机模式和以前一样。外放模式给安静、不戴耳机的房间：浏览器麦克风打开回声消除和降噪；对方一开始说话，就把您的麦克风从翻译通道掐掉，送给对方的原声也暂时静音，避免扬声器里的话被再翻一遍。对方停口后再等下面的尾音，然后要等您开口才继续翻译。对方的中文只出字幕，不从扬声器放出来。'),
+      h('div', { class: 'wp-muted' }, '耳机模式和以前一样。外放模式给安静、不戴耳机的房间：浏览器麦克风打开回声消除和降噪；对方说话时（含尾音），您的麦克风暂时不送去翻译，送给对方的原声也静音，避免扬声器里的话被再翻一遍；对方一停口就恢复。插件会自动估算对方那边的背景噪音，背景吵也不会一直当成对方在说话。对方的中文只出字幕，不从扬声器放出来。'),
       h('label', null, '外放：把对方当成「正在说话」的音量（0.005–0.2，默认 0.02）'), remoteRmsIn,
       h('label', null, '外放：对方停口后的尾音（毫秒，200–800，默认 400）'), hangIn,
-      h('label', null, '外放：把您当成「开始说话」的音量（0.005–0.2，默认 0.03）'), localRmsIn,
-      h('div', { class: 'wp-muted' }, '房间有底噪时，把「您开始说话」的音量调高一点，避免尾音刚过就把杂音送去翻译。对方声音小、门控关得太晚，就把对方音量调低。默认引擎是阿里云百炼（北京，qwen3.8-livetranslate-flash-realtime），长期 Key 只放在中转服务器上。OpenAI 仍可在上面两个下拉框里改回去。'),
+      h('label', null, '外放：把您当成「开始说话」的音量（0.005–0.2，默认 0.03；只用于诊断，不再挡住您的话）'), localRmsIn,
+      h('div', { class: 'wp-muted' }, '对方声音小、门控关得太晚，就把「对方正在说话」的音量调低；对方那边很吵、您的话老被挡住，就调高。默认引擎是阿里云百炼（北京，qwen3.8-livetranslate-flash-realtime），长期 Key 只放在中转服务器上。OpenAI 仍可在上面两个下拉框里改回去。'),
       h('label', { class: 'ws-inline' }, showIn, ' 字幕里同时显示原文'),
       h('label', null, '通话术语（每行一个专名；也会带上「基本设置」里的翻译术语表）'), termsIn,
       h('div', { class: 'wp-muted' }, '术语写成「中文 = 英文 | 西语 | 法语」时，第三段法语只给通话用，不影响原来的文字翻译。'));

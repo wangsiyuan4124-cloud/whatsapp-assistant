@@ -158,8 +158,8 @@ const WORKLET = [
   s = await waitFor((x) => !x.remoteHot && x.heardRemote, 'remote quiet');
   assert(!s.remoteHot, 'speaker: customer stops, hot flag clears');
   // 假设备麦克风一直有「嘀」声，相当于 Leo 在说话：门应重新打开
-  s = await waitFor((x) => x.gateOpen && x.leoHot, 'reopen', 3000);
-  assert(s.gateOpen && s.leoHot && Math.abs(s.duckGain - 0.15) < 0.01, 'speaker: Leo speaks, gate reopens and ducked original returns ' + s.lastLocalRms);
+  s = await waitFor((x) => x.gateOpen, 'reopen', 3000);
+  assert(s.gateOpen && Math.abs(s.duckGain - 0.15) < 0.01, 'speaker: customer stops, gate reopens after the hang time and ducked original returns');
   await page.evaluate(() => {
     window.__playNode.port.postMessage(0.3);
     const sel = document.getElementById('wat-call-audio');

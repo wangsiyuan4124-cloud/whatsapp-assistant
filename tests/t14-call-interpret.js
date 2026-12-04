@@ -255,10 +255,11 @@ function assert(cond, msg) {
 
   await page.waitForTimeout(520);
   const waiting = await page.evaluate(() => window.__WAT_CALL__.state());
-  assert(waiting.remoteHot === false && waiting.gateOpen === false && waiting.heardRemote === true && waiting.leoHot === false, 'after hangover, wait for Leo ' + JSON.stringify(waiting));
+  // 1.9.3 起对方停口、过了尾音就开门，不再等 Leo 大声开口（以前一句话开头声音轻会被挡掉）
+  assert(waiting.remoteHot === false && waiting.gateOpen === true && waiting.heardRemote === true, 'after hangover, the gate reopens without waiting for Leo to be loud ' + JSON.stringify(waiting));
 
   await page.evaluate(() => { window.__localGain.gain.value = 1; });
-  const resumed = await waitSpeaker((s) => s.leoHot && s.gateOpen, 'Leo speaking should reopen the gate');
+  const resumed = await waitSpeaker((s) => s.leoHot && s.gateOpen, 'Leo speaking keeps the gate open');
   assert(resumed.gateOpen && resumed.feedTrackId === resumed.gateTrackId, 'translation feed is the gated track, not the raw mic');
 
   await page.evaluate(() => {
