@@ -76,6 +76,7 @@ function assert(cond, msg) {
       const ss = m[2] != null ? window.__sockets[Number(m[2])] : null;
       if (ss && m[1] !== 'close') { ss.inflight = (ss.inflight || 0) + 1; ss.maxInflight = Math.max(ss.maxInflight || 0, ss.inflight); }
       if (m[3] != null) window.__waits = (window.__waits || 0) + 1;
+      if (o.fetch) window.__fetchCalls = (window.__fetchCalls || 0) + 1;
       const reply = (status, body) => setTimeout(() => { if (ss && m[1] !== 'close') ss.inflight--; o.onload({ status, responseText: JSON.stringify(body) }); }, 2);
       const auth = (o.headers && o.headers.Authorization) || '';
       if (m[1] === 'open') {
@@ -143,6 +144,8 @@ function assert(cond, msg) {
   await page.waitForTimeout(600);
   const flight = await page.evaluate(() => ({ max: window.__sockets[0].maxInflight || 0, waits: window.__waits || 0 }));
   assert(flight.max === 1 && flight.waits > 0, 'one request in flight per direction (send + receive combined) ' + JSON.stringify(flight));
+  const fx = await page.evaluate(() => ({ calls: window.__fetchCalls || 0, mode: window.__watCallDiag().relayFetch }));
+  assert(fx.calls > 0 && fx.mode === true, 'relay requests use Tampermonkey fetch mode ' + JSON.stringify(fx));
 
   await page.evaluate(() => {
     window.__sockets[0].server({ type: 'response.audio_transcript.delta', delta: 'The Tiggo is ready' });

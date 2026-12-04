@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WhatsApp 发送翻译助手（中文→外语）
 // @namespace    rely-whatsapp-translator
-// @version      1.9.3
+// @version      1.9.4
 // @description  在 WhatsApp 网页版输入中文，自动翻译成英文/其他语言再发送；对方发来的外语自动在原文下方显示中文译文；AI 分析客户级别并给出回复建议；一键生成 PI 形式发票；语音通话可同声传译（默认关闭）。
 // @match        https://web.whatsapp.com/*
 // @grant        GM_xmlhttpRequest
@@ -3343,6 +3343,43 @@
       }, opts));
     });
   }
+  // 通话时发给中转的请求：优先用 Tampermonkey 的 fetch 方式（2026-12 实测原方式每个请求要 0.35–0.4 秒，
+  // 而同一台电脑上网络来回只要约 30 毫秒，多出来的都是扩展发请求的开销）。fetch 方式在 Chrome 上不支持 timeout，这里自己计时。
+  // 第一次就失败（老版本 Tampermonkey、别的脚本管理器）就退回原方式，之后都用原方式。
+  let relayFetchOk = null;
+  function callHttpFast(opts) {
+    if (relayFetchOk === false || typeof GM_xmlhttpRequest !== 'function') return callHttp(opts);
+    return new Promise((resolve, reject) => {
+      let done = false;
+      let req = null;
+      const finish = (ok, v) => { if (done) return; done = true; clearTimeout(timer); (ok ? resolve : reject)(v); };
+      const fallback = (why) => {
+        if (done) return;
+        relayFetchOk = false;
+        diag('fetchOff', why);
+        done = true; clearTimeout(timer);
+        callHttp(opts).then(resolve, reject);
+      };
+      const timer = setTimeout(() => {
+        try { if (req && req.abort) req.abort(); } catch (e) {}
+        if (relayFetchOk !== true) fallback('timeout'); else finish(false, new Error('请求超时'));
+      }, opts.timeout || 20000);
+      try {
+        const o = Object.assign({}, opts, {
+          fetch: true,
+          onload: (r) => {
+            if (r.status >= 200 && r.status < 300) { if (relayFetchOk !== true) { relayFetchOk = true; diag('fetchOn'); } finish(true, r.responseText || ''); }
+            else if (!r.status && relayFetchOk !== true) fallback('status0');
+            else finish(false, new Error('HTTP ' + r.status + ' ' + String(r.responseText || '').slice(0, 180)));
+          },
+          onerror: () => { if (relayFetchOk !== true) fallback('error'); else finish(false, new Error('网络错误')); },
+          ontimeout: () => { if (relayFetchOk !== true) fallback('timeout'); else finish(false, new Error('请求超时')); },
+        });
+        delete o.timeout;
+        req = GM_xmlhttpRequest(o);
+      } catch (e) { fallback('throw'); }
+    });
+  }
   function relayEndpoint(relay) {
     const s = String(relay || '').trim();
     if (!s) return '';
@@ -3755,7 +3792,7 @@
     let busy = false;
     let fails = 0;
     const out = [];
-    const post = (p, data, timeout) => callHttp({ method: 'POST', url: base + p, headers: headers, data: data || '{}', timeout: timeout || 15000 });
+    const post = (p, data, timeout) => callHttpFast({ method: 'POST', url: base + p, headers: headers, data: data || '{}', timeout: timeout || 15000 });
     const end = (isErr) => {
       if (ch.readyState === 3) return;
       ch.readyState = 3;
@@ -5109,6 +5146,7 @@
       state: st,
       counts: callDiag.n,
       http: http,
+      relayFetch: relayFetchOk,
       latency: Object.keys(callDiag.lat || {}).reduce((o, k) => { const h = callDiag.lat[k]; o[k] = { n: h.n, avg: Math.round(h.sum / Math.max(1, h.n)), max: h.max, last: h.last }; return o; }, {}),
       remoteFloor: +callRemoteFloor.toFixed(4),
       levels: { remoteAvg: L.k ? +(L.rSum / L.k).toFixed(4) : 0, remoteMax: +L.rMax.toFixed(4), localAvg: L.k ? +(L.lSum / L.k).toFixed(4) : 0, localMax: +L.lMax.toFixed(4), thresholds: [callRemoteRms(), callLocalRms()] },
