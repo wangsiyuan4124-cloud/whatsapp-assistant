@@ -11,13 +11,14 @@ function assert(cond, msg) {
 }
 
 // Tampermonkey 的存储刷新后还在：测试页里用 localStorage 模拟
-async function load(page) {
-  await page.goto('file://' + path.join(__dirname, 'page.html'));
-  await page.evaluate((ver) => {
+async function load(page, offline, file) {
+  await page.goto('file://' + path.join(__dirname, file || 'page.html'));
+  await page.evaluate(([ver, off]) => {
     window.GM_getValue = (k) => { const v = localStorage.getItem('gm:' + k); return v == null ? undefined : JSON.parse(v); };
     window.GM_setValue = (k, v) => localStorage.setItem('gm:' + k, JSON.stringify(v));
     window.GM_info = { script: { version: ver } };
-  }, version);
+    if (off) window.GM_xmlhttpRequest = (o) => setTimeout(() => o.onerror && o.onerror({ status: 0 }), 5);
+  }, [version, !!offline]);
   await page.addScriptTag({ content: code });
   await page.waitForSelector('#wat-call');
   await page.waitForTimeout(400);
@@ -55,6 +56,13 @@ async function load(page) {
   const sc = logs.find((e) => e.ev === 'scrub-test').msg;
   assert(!/sk-abcdef|eyJhbGci|secretvalue|380 67 650|6503011/.test(sc) && /\*\*\*3011/.test(sc), 'keys, tokens and full phone numbers are masked: ' + sc);
   assert(!chatName || !sc.includes(chatName), 'customer name is masked (' + chatName + ')');
+
+  // 2b. 邮箱：只留域名
+  await page.evaluate(() => { window.__WAT_CALL__.log.write('warn', 'ui', 'email-test', { msg: '发给 leo.wang@boundless-auto.com 失败' }); });
+  logs = await page.evaluate(() => window.__WAT_CALL__.log.read());
+  const em = logs.find((e) => e.ev === 'email-test').msg;
+  assert(em === '发给 ***@boundless-auto.com 失败', 'email user name is masked: ' + em);
+  console.log('email sample: ' + JSON.stringify(logs.find((e) => e.ev === 'email-test')));
 
   // 3. 刷新页面后还在
   const before = logs.length;
@@ -101,6 +109,18 @@ async function load(page) {
   await page.waitForTimeout(200);
   const cleared = await page.evaluate(() => window.__WAT_CALL__.log.read().length);
   assert(cleared <= 1, 'clear empties the log (' + cleared + ' left)');
+
+  // 7. 断网时对方消息自动翻译失败：记 warn recv-translate，带耗时和原因，不记原文
+  await page.evaluate(() => { window.__WAT_CALL__.log.clear(); localStorage.removeItem('gm:watTrCache'); });
+  await load(page, true, 'page2.html'); // page2 的消息结构和 WhatsApp 一样，会触发对方消息自动翻译
+  await page.waitForTimeout(2500);
+  const incomingText = await page.evaluate(() => { const m = document.querySelector('[data-testid^=conv-msg-] [data-testid=selectable-text]'); return m ? m.textContent.trim() : ''; });
+  logs = await page.evaluate(() => window.__WAT_CALL__.log.read());
+  const rv = logs.filter((e) => e.ev === 'recv-translate');
+  assert(rv.length >= 1 && rv[0].lv === 'warn' && rv[0].m === 'translate' && rv[0].ms >= 0 && rv[0].msg, 'incoming translation failure is logged as warn recv-translate ' + JSON.stringify(rv[0]));
+  assert(rv.length <= 2, 'repeated failures within 10s are merged (' + rv.length + ' entries, n=' + (rv[0] && rv[0].n) + ')');
+  assert(!incomingText || !JSON.stringify(logs).includes(incomingText.slice(0, 12)), 'incoming message text is not logged');
+  console.log('recv-translate sample: ' + JSON.stringify(rv[0]));
 
   console.log('--- sample ---\n' + copied.split('\n').slice(0, 12).join('\n') + '\n--- end sample ---');
   await browser.close();

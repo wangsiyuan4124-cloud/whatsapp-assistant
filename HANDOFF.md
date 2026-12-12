@@ -82,7 +82,7 @@
     - `t16` 用本机临时 http 服务照这个流程模拟（文件页里 AudioWorklet 加载不了模块）。`t14` 仍测老的 RTCPeerConnection 路径。WhatsApp 以后改了处理器名字或采样率，要重新在真通话里抓一次。
     - 浮层：没通话时不显示（提示写在工具栏开关的悬停说明里）；右栏打开时贴在右栏底部；有「–」收起和「×」本通不再显示。
 
-13b. **插件日志（v1.9.6）**：统一用 `watLog(level, mod, event, {msg, err, ms, data})` 写，存 `GM_setValue('watLog')`，最多 500 条，10 秒内同一错误只累加次数。`toast(msg, true, {err, mod, ev, ms})` 会自动写一条 error，所以新加的错误提示只要走 toast 就会进日志，不要各处自己拼日志。写入前 `scrubLog` 会遮掉 sk- 密钥、Bearer、key=/token=、32 位以上的长串、7 位以上数字（留后 4 位）、当前聊天名和所有记过语言的聊天名。每通网页电话开始写 `call-start`，结束写 `call-summary`（来自 `__watCallDiag` 的摘要，不含完整诊断）。`t17` 是验收测试。
+13b. **插件日志（v1.9.6）**：统一用 `watLog(level, mod, event, {msg, err, ms, data})` 写，存 `GM_setValue('watLog')`，最多 500 条，10 秒内同一错误只累加次数。`toast(msg, true, {err, mod, ev, ms})` 会自动写一条 error，所以新加的错误提示只要走 toast 就会进日志，不要各处自己拼日志。写入前 `scrubLog` 会遮掉邮箱用户名（留域名）、sk- 密钥、Bearer、key=/token=、32 位以上的长串、7 位以上数字（留后 4 位）、当前聊天名和所有记过语言的聊天名。每通网页电话开始写 `call-start`，结束写 `call-summary`（来自 `__watCallDiag` 的摘要，不含完整诊断）。对方消息自动翻译失败记 warn `recv-translate`（v1.9.7）。`t17` 是验收测试。
 
 ## 6. 产品决定和用户偏好
 

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WhatsApp 发送翻译助手（中文→外语）
 // @namespace    rely-whatsapp-translator
-// @version      1.9.6
+// @version      1.9.7
 // @description  在 WhatsApp 网页版输入中文，自动翻译成英文/其他语言再发送；对方发来的外语自动在原文下方显示中文译文；AI 分析客户级别并给出回复建议；一键生成 PI 形式发票；语音通话可同声传译（默认关闭）。
 // @match        https://web.whatsapp.com/*
 // @grant        GM_xmlhttpRequest
@@ -196,7 +196,8 @@
   function scrubLog(v, max) {
     let t = String(v == null ? '' : v);
     try { logSecretNames().forEach((n) => { t = t.split(n).join('<客户>'); }); } catch (e) {}
-    t = t.replace(/sk-[A-Za-z0-9_-]{6,}/g, 'sk-***')
+    t = t.replace(/[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})/g, '***@$1')
+      .replace(/sk-[A-Za-z0-9_-]{6,}/g, 'sk-***')
       .replace(/\b(Bearer|Basic)\s+[^\s"',]+/gi, '$1 ***')
       .replace(/(\b(?:api[_-]?key|key|k|token|secret|password|passwd|authorization)["']?\s*[=:]\s*["']?)[^&\s"',}]+/gi, '$1***')
       .replace(/[A-Za-z0-9+/_-]{32,}={0,2}/g, '***')
@@ -694,6 +695,7 @@
     if (Date.now() < aiBackoffUntil) { aiTimer = setTimeout(aiFlush, aiBackoffUntil - Date.now()); return; }
     const batch = aiQueue.splice(0, AI_IN_BATCH);
     aiRunning = true;
+    const tAi = Date.now();
     try {
       const got = await aiTranslateIn(batch.map((q) => q.text), chat);
       const ok = [];
@@ -701,6 +703,7 @@
       if (ok.length) aiTr.put(ok);
     } catch (e) {
       batch.forEach((q) => aiErr.set(q.text, Date.now()));
+      watLog('warn', 'translate', 'recv-translate', { err: e, ms: Date.now() - tAi, data: { engine: 'ai', count: batch.length } });
       aiBackoffUntil = Date.now() + 60000; // 出错（余额不足、网络等）先停 1 分钟，避免反复请求
     } finally {
       batch.forEach((q) => aiPending.delete(q.text));
@@ -739,9 +742,14 @@
     while (running < MAX_PARALLEL && queue.length) {
       const text = queue.shift();
       running++;
+      const t0 = Date.now();
       translate(text, 'zh-CN')
         .then((res) => { trCache.set(text, res); })
-        .catch(() => { trCache.set(text, { err: true, at: Date.now() }); })
+        .catch((e) => {
+          trCache.set(text, { err: true, at: Date.now() });
+          // 对方消息翻译失败：只记原因和耗时，不记消息原文（10 秒内同样的错误只累加次数）
+          watLog('warn', 'translate', 'recv-translate', { err: e, ms: Date.now() - t0, data: { engine: 'machine' } });
+        })
         .finally(() => { running--; pending.delete(text); scanIncoming(); pump(); });
     }
   }
