@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WhatsApp 发送翻译助手（中文→外语）
 // @namespace    rely-whatsapp-translator
-// @version      1.9.4
+// @version      1.9.5
 // @description  在 WhatsApp 网页版输入中文，自动翻译成英文/其他语言再发送；对方发来的外语自动在原文下方显示中文译文；AI 分析客户级别并给出回复建议；一键生成 PI 形式发票；语音通话可同声传译（默认关闭）。
 // @match        https://web.whatsapp.com/*
 // @grant        GM_xmlhttpRequest
@@ -156,6 +156,7 @@
     ['es', 'Español 西班牙语'],
     ['ar', 'العربية 阿拉伯语'],
     ['ru', 'Русский 俄语'],
+    ['uk', 'Українська 乌克兰语'],
     ['fr', 'Français 法语'],
     ['pt', 'Português 葡萄牙语'],
     ['vi', 'Tiếng Việt 越南语'],
