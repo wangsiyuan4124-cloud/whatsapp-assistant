@@ -1,7 +1,11 @@
 'use strict';
 
 const http = require('http');
-const { allowedTarget, createServer, aliyunUpstreamUrl } = require('./server');
+const { allowedTarget, createServer, aliyunUpstreamUrl, makeRequestLog } = require('./server');
+const fs = require('fs');
+const os = require('os');
+const pathLib = require('path');
+const logDir = fs.mkdtempSync(pathLib.join(os.tmpdir(), 'relaylog-'));
 const { acceptBrowser } = require('./wsutil');
 
 function assert(cond, msg) {
@@ -80,6 +84,7 @@ function once(server, method, path, headers, body) {
   });
   await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
   const relay = createServer({
+    logDir: logDir,
     relayKey: 'secret',
     dashscopeKey: 'sk-aliyun',
     aliyunUrl: 'ws://127.0.0.1:' + upstream.address().port + '/api-ws/v1/realtime?model=qwen3.8-livetranslate-flash-realtime',
@@ -146,6 +151,39 @@ function once(server, method, path, headers, body) {
     const closed = await once(relay, 'POST', '/aliyun/close?id=' + sid, auth, '{}');
     const afterClose = await once(relay, 'POST', '/aliyun/poll?id=' + sid, auth, '{}');
     assert(closed.status === 200 && afterClose.status === 404, 'close removes the session');
+
+    // 请求日志：每个请求一行，不带参数 / 请求体 / 密钥，IP 只留前两段
+    await new Promise((r) => setTimeout(r, 200));
+    const files = fs.readdirSync(logDir);
+    const today = 'relay-' + new Date().toISOString().slice(0, 10) + '.log';
+    assert(files.indexOf(today) >= 0, 'log file is named by UTC day ' + files.join(','));
+    const lines = fs.readFileSync(pathLib.join(logDir, today), 'utf8').trim().split('\n');
+    const okLine = lines.find((l) => / POST \/aliyun\/send 200 /.test(l));
+    const badLine = lines.find((l) => / POST \/aliyun\/open 401 /.test(l));
+    const wsBad = lines.find((l) => / WS \/aliyun 401 /.test(l));
+    assert(okLine && /^\d{4}-\d\d-\d\dT[\d:.]+Z POST \/aliyun\/send 200 \d+ms ip=127\.0\.\*\.\* err=-$/.test(okLine), 'normal request line: ' + okLine);
+    assert(badLine && /err=bad relay key$/.test(badLine), 'error request line: ' + badLine);
+    assert(wsBad && /ip=127\.0\.\*\.\*/.test(wsBad), 'websocket upgrade is logged: ' + wsBad);
+    const all = lines.join('\n');
+    assert(!/secret|sk-aliyun|wrong|id=|wait=|input_audio_buffer|AAAA|session\.update/.test(all), 'no keys, query strings or bodies in the log');
+    console.log('sample ok line:  ' + okLine + '\nsample bad line: ' + badLine);
+
+    // 只留 7 天：放几份旧文件，清理后 6 天前的还在、7 天前的被删
+    const dayAgo = (n) => new Date(Date.now() - n * 86400000).toISOString().slice(0, 10);
+    ['relay-' + dayAgo(6) + '.log', 'relay-' + dayAgo(7) + '.log', 'relay-' + dayAgo(30) + '.log', 'other.txt'].forEach((n) => fs.writeFileSync(pathLib.join(logDir, n), 'x\n'));
+    relay.reqLog.sweep();
+    const left = fs.readdirSync(logDir).sort();
+    assert(left.indexOf('relay-' + dayAgo(6) + '.log') >= 0 && left.indexOf('relay-' + dayAgo(7) + '.log') < 0 && left.indexOf('relay-' + dayAgo(30) + '.log') < 0 && left.indexOf('other.txt') >= 0, 'keeps 7 days (today + 6), removes older, leaves other files: ' + left.join(','));
+    // 换天：用假时钟写到「明天」，自动换新文件
+    const tomorrow = new Date(Date.now() + 86400000);
+    const fake = makeRequestLog(logDir, { now: () => tomorrow });
+    fake.request('GET', '/health', 200, 1, '1.2.*.*', '');
+    fake.close();
+    await new Promise((r) => setTimeout(r, 100));
+    assert(fs.existsSync(pathLib.join(logDir, 'relay-' + tomorrow.toISOString().slice(0, 10) + '.log')), 'a new day goes to a new file');
+    const offLog = makeRequestLog('off');
+    offLog.request('GET', '/x', 200, 1, '-', '');
+    assert(offLog.dir === '', 'LOG_DIR=off disables logging');
   } finally {
     // Node 自带的 http 客户端会保持空闲连接，不关掉的话 server.close 永远等不到
     try { relay.hub.stop(); } catch (e) {}

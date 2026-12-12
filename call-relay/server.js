@@ -11,6 +11,8 @@
 const http = require('http');
 const https = require('https');
 const crypto = require('crypto');
+const fs = require('fs');
+const pathLib = require('path');
 const { URL } = require('url');
 const { acceptBrowser, connectUpstream, aliyunUpstreamUrl } = require('./wsutil');
 
@@ -20,6 +22,66 @@ function allowedTarget(url) {
   if (u.protocol !== 'https:' || u.hostname !== 'api.openai.com') return null;
   if (u.pathname.indexOf('/v1/realtime/') !== 0) return null;
   return u;
+}
+
+/* ---------- 请求日志 ----------
+ * 每个请求一行：UTC 时间、方法、路径（不带 ? 后面的参数，里面可能有会话号或密钥）、状态码、耗时、IP 前两段、错误原因。
+ * 不记请求体、响应体、音频、密钥。按 UTC 日期分文件 relay-YYYY-MM-DD.log，只留最近 7 天（含今天），换天时和启动时自动删旧文件。
+ * LOG_DIR 环境变量指定目录（默认本程序目录下的 logs）；设成 off 就不记。写日志出错一律忽略，不影响转发。 */
+function shortIp(req) {
+  let ip = '';
+  try {
+    const xff = String(req.headers['x-forwarded-for'] || req.headers['x-real-ip'] || '').split(',')[0].trim();
+    ip = xff || String((req.socket && req.socket.remoteAddress) || '');
+  } catch (e) { ip = ''; }
+  ip = ip.replace(/^::ffff:/, '');
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(ip)) return ip.split('.').slice(0, 2).join('.') + '.*.*';
+  if (ip.indexOf(':') >= 0) return ip.split(':').slice(0, 2).join(':') + ':*';
+  return ip || '-';
+}
+function cleanReason(v) {
+  return String(v || '').replace(/(Bearer\s+)\S+/gi, '$1***').replace(/([?&](?:k|key|token)=)[^&\s]+/gi, '$1***')
+    .replace(/sk-[A-Za-z0-9_-]{6,}/g, 'sk-***').replace(/\s+/g, ' ').slice(0, 160) || '-';
+}
+function makeRequestLog(dir, opts) {
+  opts = opts || {};
+  const off = { line() {}, request() {}, event() {}, sweep() {}, close() {}, dir: '' };
+  if (!dir || dir === 'off') return off;
+  const keepDays = opts.keepDays || 7;
+  const now = opts.now || (() => new Date());
+  try { fs.mkdirSync(dir, { recursive: true }); } catch (e) { return off; }
+  let day = '';
+  let stream = null;
+  function sweep() {
+    try {
+      const today = Date.parse(now().toISOString().slice(0, 10) + 'T00:00:00Z');
+      const oldest = today - (keepDays - 1) * 86400000;
+      fs.readdirSync(dir).forEach((name) => {
+        const m = /^relay-(\d{4}-\d\d-\d\d)\.log$/.exec(name);
+        if (m && Date.parse(m[1] + 'T00:00:00Z') < oldest) { try { fs.unlinkSync(pathLib.join(dir, name)); } catch (e) {} }
+      });
+    } catch (e) { /* 清理失败下次再试 */ }
+  }
+  function line(text) {
+    try {
+      const d = now().toISOString().slice(0, 10);
+      if (d !== day || !stream) {
+        try { if (stream) stream.end(); } catch (e) {}
+        stream = fs.createWriteStream(pathLib.join(dir, 'relay-' + d + '.log'), { flags: 'a' });
+        stream.on('error', () => { stream = null; });
+        day = d;
+        sweep();
+      }
+      stream.write(text + '\n');
+    } catch (e) { /* 日志写不了也不影响转发 */ }
+  }
+  function request(method, path, status, ms, ip, reason) {
+    line(now().toISOString() + ' ' + method + ' ' + path + ' ' + status + ' ' + Math.max(0, Math.round(ms)) + 'ms ip=' + ip + ' err=' + cleanReason(reason));
+  }
+  function event(path, status, ms, reason) { request('EVENT', path, status, ms, '-', reason); }
+  function close() { try { if (stream) stream.end(); } catch (e) {} stream = null; }
+  sweep();
+  return { line, request, event, sweep, close, dir };
 }
 
 function readBody(req, limit) {
@@ -45,6 +107,7 @@ function send(res, status, payload, extra) {
     'Access-Control-Allow-Headers': 'authorization, content-type',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
   }, extra || {});
+  if (status >= 400 && payload && typeof payload === 'object' && payload.error) { try { res.__relayErr = String(payload.error); } catch (e) {} }
   res.writeHead(status, headers);
   res.end(body);
 }
@@ -139,6 +202,7 @@ function makeHub(deps) {
       up.onFrame((t) => push(s, t));
       up.onClose(() => finish(s));
     }).catch((e) => {
+      try { if (deps.reqLog) deps.reqLog.event('/aliyun/upstream', 502, Date.now() - s.lastSeen, (e && e.message) || 'upstream failed'); } catch (x) {}
       push(s, JSON.stringify({ type: 'error', error: { message: 'relay: ' + ((e && e.message) || 'upstream failed') } }));
       finish(s);
     });
@@ -254,18 +318,22 @@ function relayKeyFrom(req) {
 function attachAliyun(server, deps) {
   server.on('upgrade', (req, socket) => {
     const path = (req.url || '/').split('?')[0];
-    if (path !== '/aliyun') { socket.destroy(); return; }
+    const wsLog = (status, reason) => { try { if (deps.reqLog) deps.reqLog.request('WS', path, status, 0, shortIp(req), reason); } catch (e) {} };
+    if (path !== '/aliyun') { wsLog(404, 'not found'); socket.destroy(); return; }
     if (!deps.relayKey || relayKeyFrom(req) !== deps.relayKey) {
+      wsLog(401, 'bad relay key');
       socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
     }
     const upstreamUrl = deps.aliyunUrl || aliyunUpstreamUrl(deps.aliyunWorkspace, deps.aliyunModel);
     if (!upstreamUrl || !deps.dashscopeKey) {
+      wsLog(503, 'aliyun not configured');
       socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
     }
+    wsLog(101, '');
     const browser = acceptBrowser(req, socket);
     if (!browser) return;
     const pending = [];
@@ -290,14 +358,30 @@ function attachAliyun(server, deps) {
 function createServer(deps) {
   deps = deps || {};
   if (!deps.hub) deps.hub = makeHub(deps);
+  if (!deps.reqLog) deps.reqLog = makeRequestLog(deps.logDir);
   const server = http.createServer((req, res) => {
+    const t0 = Date.now();
+    let logged = false;
+    const done = () => {
+      if (logged) return;
+      logged = true;
+      try {
+        const aborted = !res.writableFinished;
+        deps.reqLog.request(req.method || '-', (req.url || '/').split('?')[0], aborted ? 499 : res.statusCode, Date.now() - t0, shortIp(req),
+          aborted ? 'client closed before reply' : res.__relayErr);
+      } catch (e) {}
+    };
+    res.on('finish', done);
+    res.on('close', done);
     handle(req, res, deps).catch((e) => {
+      try { res.__relayErr = e.message || 'error'; } catch (x) {}
       if (!res.headersSent) send(res, 500, { error: e.message || 'error' });
     });
   });
   attachAliyun(server, deps);
   server.hub = deps.hub;
-  server.on('close', () => { try { deps.hub.stop(); } catch (e) {} });
+  server.reqLog = deps.reqLog;
+  server.on('close', () => { try { deps.hub.stop(); } catch (e) {} try { deps.reqLog.close(); } catch (e) {} });
   return server;
 }
 
@@ -313,12 +397,13 @@ if (require.main === module) {
     console.error('请设置 RELAY_KEY，以及 OPENAI_API_KEY 或 DASHSCOPE_API_KEY + ALIYUN_WORKSPACE。不要把 Key 写进代码。');
     process.exit(1);
   }
+  const logDir = process.env.LOG_DIR || pathLib.join(__dirname, 'logs');
   const server = createServer({
-    openaiKey, relayKey, forward: forwardOpenAI, dashscopeKey, aliyunWorkspace, aliyunModel,
+    openaiKey, relayKey, forward: forwardOpenAI, dashscopeKey, aliyunWorkspace, aliyunModel, logDir,
   });
   server.listen(port, () => {
-    console.log('通话同传中转已监听 http://127.0.0.1:' + port + '/session 和 /aliyun');
+    console.log('通话同传中转已监听 http://127.0.0.1:' + port + '/session 和 /aliyun；请求日志：' + (server.reqLog && server.reqLog.dir ? server.reqLog.dir : '关闭'));
   });
 }
 
-module.exports = { allowedTarget, createServer, handle, aliyunUpstreamUrl };
+module.exports = { allowedTarget, createServer, handle, aliyunUpstreamUrl, makeRequestLog, shortIp };
