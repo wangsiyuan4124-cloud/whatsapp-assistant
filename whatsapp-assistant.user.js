@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WhatsApp 发送翻译助手（中文→外语）
 // @namespace    rely-whatsapp-translator
-// @version      1.9.5
+// @version      1.9.6
 // @description  在 WhatsApp 网页版输入中文，自动翻译成英文/其他语言再发送；对方发来的外语自动在原文下方显示中文译文；AI 分析客户级别并给出回复建议；一键生成 PI 形式发票；语音通话可同声传译（默认关闭）。
 // @match        https://web.whatsapp.com/*
 // @grant        GM_xmlhttpRequest
@@ -178,6 +178,97 @@
     get(k, d) { try { const v = GM_getValue(k); return v === undefined ? d : v; } catch (e) { return d; } },
     set(k, v) { try { GM_setValue(k, v); } catch (e) {} },
   };
+
+  /* ---------------- 插件日志 ----------------
+   * 出问题时在 ⚙ 设置 →「日志」里点「复制日志」发给开发者。只记事件和错误：
+   * UTC 时间、级别、模块（translate / ai / pi / vehicle / call / ui）、事件名、错误信息、stack 前 5 行、耗时、插件版本。
+   * 绝不记聊天正文、AI 回复正文、密钥 / token、客户姓名、完整电话号码（最多留后 4 位）。
+   * 只留最近 500 条，存在 Tampermonkey 的本地存储里（刷新不丢）。写日志出错一律吞掉，不影响主功能。 */
+  const LOG_KEY = 'watLog';
+  const LOG_MAX = 500;
+  const PLUGIN_VERSION = (() => { try { return String(GM_info.script.version || ''); } catch (e) { return ''; } })();
+  function logSecretNames() {
+    const out = [];
+    try { const n = getChatName(); if (n) out.push(n); } catch (e) {}
+    try { Object.keys(store.get('chatLangs', {}) || {}).slice(0, 300).forEach((n) => out.push(n)); } catch (e) {}
+    return out.filter((n) => n && n.length >= 2).sort((a, b) => b.length - a.length);
+  }
+  function scrubLog(v, max) {
+    let t = String(v == null ? '' : v);
+    try { logSecretNames().forEach((n) => { t = t.split(n).join('<客户>'); }); } catch (e) {}
+    t = t.replace(/sk-[A-Za-z0-9_-]{6,}/g, 'sk-***')
+      .replace(/\b(Bearer|Basic)\s+[^\s"',]+/gi, '$1 ***')
+      .replace(/(\b(?:api[_-]?key|key|k|token|secret|password|passwd|authorization)["']?\s*[=:]\s*["']?)[^&\s"',}]+/gi, '$1***')
+      .replace(/[A-Za-z0-9+/_-]{32,}={0,2}/g, '***')
+      .replace(/\+?\d[\d\s()-]{5,}\d/g, (m) => { const d = m.replace(/\D/g, ''); return d.length >= 7 ? '***' + d.slice(-4) : m; });
+    max = max || 300;
+    return t.length > max ? t.slice(0, max) + '…' : t;
+  }
+  function scrubLogData(d, depth) {
+    if (d == null || typeof d === 'number' || typeof d === 'boolean') return d;
+    if (typeof d === 'string') return scrubLog(d, 160);
+    if ((depth || 0) > 3) return '…';
+    if (Array.isArray(d)) return d.slice(0, 30).map((x) => scrubLogData(x, (depth || 0) + 1));
+    const o = {};
+    Object.keys(d).slice(0, 40).forEach((k) => { o[k] = scrubLogData(d[k], (depth || 0) + 1); });
+    return o;
+  }
+  function readLog() {
+    try { const a = GM_getValue(LOG_KEY); return Array.isArray(a) ? a.slice() : []; } catch (e) { return []; }
+  }
+  // 统一的写日志函数。info: { msg, err, ms, data }。同一条错误 10 秒内重复出现只累加次数（断网时不刷屏）。
+  function watLog(level, mod, event, info) {
+    try {
+      info = info || {};
+      const err = info.err;
+      const e = { t: new Date().toISOString(), lv: level || 'info', m: mod || 'ui', ev: String(event || ''), v: PLUGIN_VERSION };
+      const msg = info.msg != null ? info.msg : (err ? (err.message || String(err)) : '');
+      if (msg) e.msg = scrubLog(msg);
+      if (err && err.stack) e.stack = String(err.stack).split('\n').slice(0, 5).map((x) => scrubLog(x, 200)).join('\n');
+      const ms = info.ms != null ? info.ms : (err && err.ms);
+      if (ms != null && isFinite(ms)) e.ms = Math.round(ms);
+      if (info.data) e.data = scrubLogData(info.data);
+      const arr = readLog();
+      const last = arr[arr.length - 1];
+      if (last && last.lv === e.lv && last.m === e.m && last.ev === e.ev && last.msg === e.msg && Date.parse(e.t) - Date.parse(last.t2 || last.t) < 10000) {
+        last.n = (last.n || 1) + 1;
+        last.t2 = e.t;
+        if (e.ms != null) last.ms = e.ms;
+      } else {
+        arr.push(e);
+      }
+      if (arr.length > LOG_MAX) arr.splice(0, arr.length - LOG_MAX);
+      GM_setValue(LOG_KEY, arr);
+    } catch (x) { /* 写日志出错不能影响主功能 */ }
+  }
+  // 提示文字 → 模块（toast 统一写日志时用；调用处也可以直接指定）
+  function logModFor(msg) {
+    const t = String(msg || '');
+    if (/通话|同传|中转|阿里云|百炼|OpenAI|临时密钥/.test(t)) return 'call';
+    if (/PI|发票|银行|公章|编号|提取/.test(t)) return 'pi';
+    if (/车型|资料|照片|视频|介绍|导入|添加失败/.test(t)) return 'vehicle';
+    if (/翻译|输入框|发送按钮/.test(t)) return 'translate';
+    if (/AI|DeepSeek|分析|学习|草稿|话术/.test(t)) return 'ai';
+    return 'ui';
+  }
+  function browserVersion() {
+    try {
+      const ua = navigator.userAgent || '';
+      const m = ua.match(/Edg\/[\d.]+/) || ua.match(/Chrome\/[\d.]+/) || ua.match(/Firefox\/[\d.]+/) || ua.match(/Version\/[\d.]+.*Safari/);
+      return (m ? m[0] : 'unknown') + ' / ' + (navigator.platform || '');
+    } catch (e) { return 'unknown'; }
+  }
+  function logLine(e) {
+    return e.t + (e.t2 ? '~' + e.t2.slice(11) : '') + ' ' + String(e.lv).toUpperCase().padEnd(5) + ' [' + e.m + '] ' + e.ev +
+      (e.n > 1 ? ' ×' + e.n : '') + (e.ms != null ? ' ' + e.ms + 'ms' : '') + (e.msg ? ' | ' + e.msg : '') +
+      (e.data ? ' | ' + JSON.stringify(e.data) : '') + (e.stack ? '\n    ' + e.stack.split('\n').join('\n    ') : '') + '  (v' + e.v + ')';
+  }
+  function logText() {
+    const arr = readLog();
+    return ['WhatsApp 助手日志', '插件版本：' + PLUGIN_VERSION, '浏览器：' + browserVersion(), '复制时间：' + new Date().toISOString(), '条数：' + arr.length + '（最多保留 ' + LOG_MAX + ' 条）', '----']
+      .concat(arr.map(logLine)).join('\n');
+  }
+  function clearLog() { try { GM_setValue(LOG_KEY, []); } catch (e) {} }
   const settings = {
     get defaultLang() { return store.get('defaultLang', 'en'); },
     set defaultLang(v) { store.set('defaultLang', v); },
@@ -399,8 +490,10 @@
     const lang = getChatLang();
     busy = true;
     ui.setBusy(true);
+    const tStart = Date.now();
     try {
       const res = await translateOut(original, lang);
+      if (res.note && /失败/.test(res.note)) watLog('warn', 'translate', 'ai-fallback', { msg: res.note, ms: Date.now() - tStart, data: { lang: lang } });
       if (getInputText(el) !== original) { toast('输入内容已改变，已取消本次翻译', true); return; }
       if (!(await replaceInputText(el, res.text))) { toast('无法写入输入框，请刷新页面后重试', true); return; }
       lastTranslated = getInputText(el);
@@ -413,7 +506,7 @@
         toast((res.note ? res.note + '。' : '') + '已翻译为 ' + lang.toUpperCase() + '（' + res.via + '），检查后按回车发送');
       }
     } catch (e) {
-      toast('翻译失败：' + e.message + '（原文未发送）', true);
+      toast('翻译失败：' + e.message + '（原文未发送）', true, { err: e, mod: 'translate', ev: 'send-translate', ms: Date.now() - tStart });
     } finally {
       busy = false;
       ui.setBusy(false);
@@ -873,7 +966,11 @@
   toastEl.id = 'wat-toast';
   document.documentElement.appendChild(toastEl);
   let toastTimer;
-  function toast(msg, isErr) {
+  // 错误提示统一写日志：extra = { err, mod, ev, ms }（都可省略；模块按提示文字判断）
+  function toast(msg, isErr, extra) {
+    if (isErr) {
+      try { watLog('error', (extra && extra.mod) || logModFor(msg), (extra && extra.ev) || 'notice', { msg: msg, err: extra && extra.err, ms: extra && extra.ms }); } catch (e) {}
+    }
     try { if (typeof panelNotice === 'function' && panelNotice(msg, isErr)) return; } catch (e) { /* 面板还没初始化 */ }
     toastEl.textContent = msg;
     toastEl.className = isErr ? 'err' : '';
@@ -1251,6 +1348,16 @@
     return null;
   }
   async function callDeepSeek(messages, maxTokens, opts) {
+    const t0 = Date.now();
+    try {
+      return await callDeepSeekInner(messages, maxTokens, opts);
+    } catch (e) {
+      try { e.ms = Date.now() - t0; } catch (x) {}
+      watLog('warn', 'ai', 'deepseek-fail', { err: e, ms: Date.now() - t0 });
+      throw e;
+    }
+  }
+  async function callDeepSeekInner(messages, maxTokens, opts) {
     const json = !(opts && opts.json === false);
     let lastErr = null;
     for (let attempt = 0; attempt < 2; attempt++) { // 偶尔返回空内容或格式不对，自动重试一次
@@ -1694,7 +1801,7 @@
     } catch (e) {
       if (getChatName() === name && !saved) showPanel(h('div', null, h('p', { style: 'color:#c62828' }, '分析失败：' + e.message), h('button', { onclick: () => analyzeCurrent(true) }, '重试')));
       setStatus('');
-      toast('分析失败：' + e.message, true);
+      toast('分析失败：' + e.message, true, { err: e, mod: 'ai', ev: 'analyze' });
     } finally {
       analyzing = false;
     }
@@ -1723,7 +1830,7 @@
         store.set('analyses', all);
         if (getChatName() === name && panelView === 'result') showPanel(renderResult(normalizeResult(all[name].result), all[name].at));
       }
-    } catch (e) { toast(e.message, true); btn.disabled = false; btn.textContent = old; }
+    } catch (e) { toast(e.message, true, { err: e, mod: 'ai' }); btn.disabled = false; btn.textContent = old; }
   }
 
   /* ---------- AI 助手（独立对话，和客户无关；像豆包 / DeepSeek App） ---------- */
@@ -1975,6 +2082,29 @@
     const learnSec = learnSettingsSection();
     const catSec = catalogSettingsSection();
     const callSec = callSettingsSection();
+    const logView = h('pre', { class: 'ws-log', style: 'display:none;max-height:320px;overflow:auto;white-space:pre-wrap;font-size:11px;background:#f0f2f5;padding:8px;border-radius:8px;margin:8px 0 0' });
+    const logCount = h('div', { class: 'wp-muted' });
+    const refreshLogCount = () => { logCount.textContent = '现在有 ' + readLog().length + ' 条（最多保留 ' + LOG_MAX + ' 条，刷新页面不会丢）。'; };
+    refreshLogCount();
+    const logSec = h('div', null,
+      h('div', { class: 'wp-muted', style: 'margin-top:8px' }, '插件会记下错误和关键事件（翻译失败、AI 报错、PI / 车型资料出错、每通电话的摘要）。不记聊天内容、AI 回复内容、密钥、客户姓名和完整电话号码。出问题时点「复制日志」发给开发者。'),
+      logCount,
+      h('div', { class: 'wp-btns' },
+        h('button', { class: 'sec', id: 'wat-log-view', type: 'button', onclick: () => {
+          if (logView.style.display === 'none') { logView.textContent = logText(); logView.style.display = ''; }
+          else logView.style.display = 'none';
+          refreshLogCount();
+        } }, '查看日志'),
+        h('button', { class: 'sec', id: 'wat-log-copy', type: 'button', onclick: () => {
+          const txt = logText();
+          try { window.__watLastLogCopy = txt; } catch (e) {}
+          navigator.clipboard.writeText(txt).then(() => toast('日志已复制（' + readLog().length + ' 条），可以直接粘贴发给开发者'), () => toast('复制失败，请点「查看日志」后手动全选复制', true));
+        } }, '复制日志'),
+        h('button', { class: 'sec', id: 'wat-log-clear', type: 'button', onclick: () => {
+          if (!confirm('清空全部 ' + readLog().length + ' 条日志？清空后无法恢复。')) return;
+          clearLog(); logView.textContent = ''; logView.style.display = 'none'; refreshLogCount(); toast('日志已清空');
+        } }, '清空日志')),
+      logView);
     const pbBox = h('div', { class: 'ws-pb' });
     const renderPb = () => {
       pbBox.innerHTML = '';
@@ -2000,18 +2130,19 @@
       learn: learnSec,
       cat: catSec,
       call: callSec,
+      log: logSec,
     };
     const tabBtns = {};
     const showTab = (k) => {
       Object.keys(pages).forEach((x) => { pages[x].style.display = x === k ? '' : 'none'; tabBtns[x].classList.toggle('on', x === k); });
     };
-    [['basic', '基本设置'], ['call', '通话同传'], ['pi', 'PI 发票（公司 / 银行 / 公章 / Logo）'], ['pb', '话术库'], ['learn', 'AI 学到的'], ['cat', '车型资料']].forEach(([k, t]) => {
+    [['basic', '基本设置'], ['call', '通话同传'], ['pi', 'PI 发票（公司 / 银行 / 公章 / Logo）'], ['pb', '话术库'], ['learn', 'AI 学到的'], ['cat', '车型资料'], ['log', '日志']].forEach(([k, t]) => {
       tabBtns[k] = h('button', { class: 'ws-tab', onclick: () => showTab(k) }, t);
     });
     setDlg.appendChild(h('div', { class: 'ws-card' },
       h('div', { class: 'wp-head' }, h('b', null, '翻译助手设置'), h('button', { class: 'wp-x', onclick: () => { setDlg.style.display = 'none'; } }, '×')),
       h('div', { class: 'ws-tabs' }, Object.values(tabBtns)),
-      pages.basic, pages.call, pages.pi, pages.pb, pages.learn, pages.cat,
+      pages.basic, pages.call, pages.pi, pages.pb, pages.learn, pages.cat, pages.log,
       h('div', { class: 'wp-btns ws-save', style: 'justify-content:flex-end;margin-top:10px' },
         h('button', { class: 'sec', onclick: () => {
           const data = JSON.stringify(ai.playbook(), null, 2);
@@ -2082,7 +2213,7 @@
         styleIn.value = np.style; rulesIn.value = np.rules;
         render();
         toast('学习完成，下面的总结可以直接修改，改完点「保存」');
-      } catch (e) { toast(e.message, true); } finally { learnBtn.disabled = false; learnBtn.textContent = '学习我的风格'; }
+      } catch (e) { toast(e.message, true, { err: e, mod: 'ai', ev: 'learn-style' }); } finally { learnBtn.disabled = false; learnBtn.textContent = '学习我的风格'; }
     };
     const sec = h('div', null,
       h('div', { class: 'wp-muted', style: 'margin-top:8px' }, '插件会自动记下你发出的回复（包括你改过的 AI 稿和在「和 AI 改一改」里提的要求），写建议回复时照着你的风格写。数据只存在这台电脑的浏览器里。'),
@@ -2422,7 +2553,7 @@
     showPanel(h('div', { class: 'wp-muted', style: 'padding:24px 0;text-align:center' }, 'AI 正在从聊天中提取 PI 信息…'), '生成 PI');
     try {
       pi = mergeExtracted(pi, await extractPiFromChat(readConversation(80), chatName));
-    } catch (e) { toast('提取失败：' + e.message + '，请手动填写', true); }
+    } catch (e) { toast('提取失败：' + e.message + '，请手动填写', true, { err: e, mod: 'pi', ev: 'pi-extract' }); }
     if (getChatName() === chatName && panelView === 'pi') renderPiEditor(pi, true);
   }
 
@@ -2467,7 +2598,7 @@
 
     const busyBtn = (btn, fn) => async () => {
       const old = btn.textContent; btn.disabled = true; btn.textContent = '处理中…';
-      try { await fn(); } catch (e) { toast(e.message, true); } finally { btn.disabled = false; btn.textContent = old; }
+      try { await fn(); } catch (e) { toast(e.message, true, { err: e, mod: 'pi', ev: 'pi-make' }); } finally { btn.disabled = false; btn.textContent = old; }
     };
     const build = async () => {
       const cfg = piCfg.get();
@@ -2810,7 +2941,7 @@
       return;
     }
     let all = [];
-    try { all = await mediaDb.all(); } catch (e) { toast('读取照片视频失败：' + e.message, true); }
+    try { all = await mediaDb.all(); } catch (e) { toast('读取照片视频失败：' + e.message, true, { err: e, mod: 'vehicle', ev: 'media-read' }); }
     if (getChatName() !== chatName || panelView !== 'cat') return;
     const gid = catSel[chatName] && cat.groups.some((g) => g.id === catSel[chatName]) ? catSel[chatName] : guessGroup(cat);
     catSel[chatName] = gid;
@@ -2883,7 +3014,7 @@
         if (!json || !json.reply) throw new Error('AI 没有写出介绍，请重试');
         if (getChatName() === chatName && panelView === 'cat') setIntro(String(json.reply), String(json.reply_zh || ''), true);
         else { st.intro = String(json.reply); st.introZh = String(json.reply_zh || ''); st.introAi = true; }
-      } catch (e) { toast(e.message, true); } finally { aiBtn.disabled = false; aiBtn.textContent = 'AI 按客户需求写'; }
+      } catch (e) { toast(e.message, true, { err: e, mod: 'vehicle', ev: 'intro-ai' }); } finally { aiBtn.disabled = false; aiBtn.textContent = 'AI 按客户需求写'; }
     };
 
     // 照片
@@ -2906,7 +3037,7 @@
     const heroUrl = async () => { const m = imgs.find((x) => picked.has(x.id)) || imgs[0]; return m ? blobToDataUrl(m.blob) : ''; };
     const specPage = async () => renderSpecPage(cat, g, langSel.value, priceIn.checked && hasCif, await heroUrl(), piCfg.get());
     const prevBtn = h('button', { class: 'sec' }, '预览规格书');
-    prevBtn.onclick = async () => { prevBtn.disabled = true; try { showPiPreview(await specPage()); } catch (e) { toast(e.message, true); } finally { prevBtn.disabled = false; } };
+    prevBtn.onclick = async () => { prevBtn.disabled = true; try { showPiPreview(await specPage()); } catch (e) { toast(e.message, true, { err: e, mod: 'vehicle', ev: 'spec-preview' }); } finally { prevBtn.disabled = false; } };
 
     // 视频
     const vidBox = h('div');
@@ -2936,7 +3067,7 @@
         if (getChatName() !== chatName) throw new Error('聊天已切换，已取消');
         await attachToChat(files);
         toast('已放进发送预览（' + files.length + ' 个文件），确认后点发送');
-      } catch (e) { toast(e.message, true); } finally { sendBtn.textContent = old; refreshSend(); }
+      } catch (e) { toast(e.message, true, { err: e, mod: 'vehicle', ev: 'catalog-send' }); } finally { sendBtn.textContent = old; refreshSend(); }
     };
     refreshSend();
 
@@ -3032,7 +3163,7 @@
         const r = await importCatalogFolder(folderIn.files, (n, t) => { folderBtn.textContent = '导入中 ' + n + '/' + t + '…'; });
         toast('已导入「' + (r.cat.name || '车型资料') + '」，照片和视频 ' + r.media + ' 个');
         renderPrices(); renderMedia();
-      } catch (e) { toast('导入失败：' + e.message, true); } finally { folderBtn.disabled = false; folderBtn.textContent = '导入资料包文件夹'; folderIn.value = ''; }
+      } catch (e) { toast('导入失败：' + e.message, true, { err: e, mod: 'vehicle', ev: 'catalog-import' }); } finally { folderBtn.disabled = false; folderBtn.textContent = '导入资料包文件夹'; folderIn.value = ''; }
     };
     let addGroups = [];
     const addIn = h('input', { type: 'file', multiple: 'multiple', accept: 'image/*,video/*', style: 'display:none' });
@@ -3041,7 +3172,7 @@
       addBtn.disabled = true;
       let n = 0;
       try { for (const f of [...addIn.files]) { if (await addMediaFile(f, addGroups, 'manual')) n++; addBtn.textContent = '添加中 ' + n + '…'; } toast('已添加 ' + n + ' 个'); }
-      catch (e) { toast('添加失败：' + e.message, true); } finally { addBtn.disabled = false; addBtn.textContent = '添加照片/视频'; addIn.value = ''; renderMedia(); }
+      catch (e) { toast('添加失败：' + e.message, true, { err: e, mod: 'vehicle', ev: 'media-add' }); } finally { addBtn.disabled = false; addBtn.textContent = '添加照片/视频'; addIn.value = ''; renderMedia(); }
     };
     const sec = h('div', null,
       h('div', { class: 'wp-muted', style: 'margin-top:8px' }, '车型参数、价格、照片和视频只保存在这台电脑的浏览器里。换电脑或清除浏览器数据后要重新导入。'),
@@ -4820,10 +4951,42 @@
     try { ctx.addEventListener('statechange', () => { if (ctx.state === 'closed' && callVoip && callVoip.playCtx === ctx) endVoipCall('通话已结束'); }); } catch (e) {}
     setTimeout(() => { try { callTick(); } catch (e) {} }, 0);
   }
+  // 每通电话结束时写一条摘要：时长、断线 / 重连次数、丢包率、延迟、错误事件。完整诊断数据不写。
+  function logCallSummary(why) {
+    try {
+      const r = callDiagReport();
+      const c = r.counts || {};
+      const dirSum = (d) => {
+        const sent = c[d + '.pkt'] || 0, drop = c[d + '.drop'] || 0;
+        const lat = {};
+        Object.keys(r.latency || {}).filter((k) => k.indexOf(d + '.') === 0).forEach((k) => { lat[k.slice(d.length + 1)] = [r.latency[k].avg, r.latency[k].max]; });
+        const hs = r.http[d + '.send'] || {}, hp = r.http[d + '.poll'] || {};
+        return {
+          packets: sent, dropRate: sent + drop ? +(drop / (sent + drop) * 100).toFixed(2) : 0,
+          opens: c[d + '.open'] || 0,
+          reconnects: Math.max(0, (c[d + '.open'] || 0) - 1),
+          failures: (c[d + '.xFail'] || 0) + (c[d + '.sendFail'] || 0) + (c[d + '.pollFail'] || 0) + (c[d + '.openFail'] || 0),
+          sentences: c[d + '.ev.response.done'] || 0,
+          reqMs: [hs.avg || 0, hs.max || 0, hp.avg || 0, hp.max || 0],
+          latencyAvgMax: lat,
+        };
+      };
+      const errors = (callDiag.log || []).filter((x) => /Fail|fetchOff|legacy|drop/.test(x[1]) || (x[1] === 'status' && /中断|失败|没连上|断开|暂停|没准备好/.test(String(x[2])))).slice(-15).map((x) => x[0] + 's ' + x[1] + (x[2] != null && x[1] !== 'drop' ? ' ' + String(x[2]) : ''));
+      watLog(errors.length ? 'warn' : 'info', 'call', 'call-summary', {
+        msg: why || '',
+        data: {
+          secs: r.secs, mode: r.state.audioMode, out: dirSum('out'), in: dirSum('in'),
+          fetch: r.relayFetch, gateFlips: c.gate || 0, remoteFloor: r.remoteFloor,
+          errors: errors,
+        },
+      });
+    } catch (e) { /* 摘要失败不影响挂断 */ }
+  }
   function endVoipCall(why) {
     const v = callVoip;
     if (!v) return;
     diag('voipEnd', why || '');
+    logCallSummary(why || '');
     v.ended = true;
     shutdownCall(why || '');
     if (v.mapped && v.raw) { try { v.raw.stop(); } catch (e) {} } // WhatsApp 拿的是克隆，原麦克风由插件关掉
@@ -4834,6 +4997,7 @@
   async function beginVoipCall() {
     if (callStarting) return;
     diagReset();
+    watLog('info', 'call', 'call-start', { data: { mapped: !!(callVoip && callVoip.mapped), mode: callAudioMode(), engine: callOutId() + '/' + callInId() } });
     diag('voipBegin', { mapped: !!(callVoip && callVoip.mapped), remote: !!(callVoip && callVoip.remote), rate: callAudio ? callAudio.sampleRate : 0, mode: callAudioMode(), target: callTargetLang() });
     callStarting = true;
     callPhase = 'starting';
@@ -5226,7 +5390,7 @@
           toast('OpenAI 临时密钥已拿到。');
         } else throw new Error('请填写中转地址');
       } catch (e) {
-        toast('连接失败：' + e.message, true);
+        toast('连接失败：' + e.message, true, { err: e, mod: 'call', ev: 'relay-test' });
       } finally {
         testBtn.disabled = false;
         testBtn.textContent = old;
@@ -5310,6 +5474,7 @@
           aliyunSession: aliyunSession,
           aliyunPhrases: aliyunPhrases,
           aliyunWsUrl: aliyunWsUrl,
+          log: { write: watLog, read: readLog, text: logText, clear: clearLog, scrub: scrubLog },
         };
       }
     } catch (e) { /* 正式页面不挂测试接口 */ }

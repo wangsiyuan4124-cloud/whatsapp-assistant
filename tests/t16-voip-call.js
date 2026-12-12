@@ -198,6 +198,11 @@ const WORKLET = [
   s = await waitFor((x) => !x.voip && x.phase === 'idle', 'hangup', 3000);
   assert(!s.voip && s.phase === 'idle' && !s.engaged, 'hang-up detected, call shut down');
   assert(s.lastMicState === 'ended', 'raw mic released after hang-up ' + s.lastMicState);
+  const sumLog = await page.evaluate(() => window.__WAT_CALL__.log.read().filter((e) => e.m === 'call'));
+  const sum = sumLog.find((e) => e.ev === 'call-summary');
+  assert(sumLog.some((e) => e.ev === 'call-start') && sum && sum.data && sum.data.secs >= 0 && sum.data.out && 'dropRate' in sum.data.out && Array.isArray(sum.data.errors),
+    'call start and end summary are written to the plugin log ' + JSON.stringify(sum && sum.data).slice(0, 300));
+  assert(!JSON.stringify(sumLog).includes('"log"'), 'summary does not carry the full diagnostic log');
   await page.waitForTimeout(3200);
   s = await state();
   assert(!s.boxVisible, 'overlay hidden after the call');

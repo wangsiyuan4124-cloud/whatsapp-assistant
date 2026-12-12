@@ -7,6 +7,8 @@
 - 开发交接说明：见 [HANDOFF.md](HANDOFF.md)
 - 测试：`cd tests && npm install && npx playwright install chromium && npm test`
 
+出问题时：⚙ 设置 →「日志」→「复制日志」，把内容发给开发者。日志只记错误和关键事件（含每通电话的摘要），不记聊天内容、AI 回复、密钥、客户姓名和完整电话号码，最多保留 500 条。
+
 注意：本仓库公开，API Key、银行信息、公章、Logo 只保存在使用者浏览器的插件设置里，不要提交到仓库。
 
 ## 通话同传
